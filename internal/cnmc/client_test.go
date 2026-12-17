@@ -333,15 +333,18 @@ func TestClientEndpointsAndHonestNormalization(t *testing.T) {
 	client := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
 	ctx := context.Background()
 
-	// Electricity sorted by first year price ascending, PVPC note attached.
+	// Electricity separates historical PVPC from forward ranked offers, attaches PVPC note.
 	elec, err := client.CompareElectricity(ctx, ElectricityOptions{PostalCode: "28001", Home: true, Limit: 10})
 	if err != nil {
 		t.Fatalf("CompareElectricity: %v", err)
 	}
-	if elec.Count != 2 || elec.Offers[0].OfferName != "PVPC Histórico" {
-		t.Fatalf("unexpected electricity ordering: %+v", elec.Offers)
+	if elec.Count != 1 || elec.Offers[0].OfferName != "Plan Verde" {
+		t.Fatalf("unexpected electricity forward ordering: %+v", elec.Offers)
 	}
-	if elec.Source.License != SourceLicense || elec.Source.EndpointType != EndpointTypePublicWeb {
+	if len(elec.HistoricalReferences) != 1 || elec.HistoricalReferences[0].OfferName != "PVPC Histórico" {
+		t.Fatalf("unexpected historical references: %+v", elec.HistoricalReferences)
+	}
+	if elec.Source.License != SourceLicensePublicWeb || elec.Source.EndpointType != EndpointTypePublicWeb {
 		t.Fatalf("unexpected source attribution: %+v", elec.Source)
 	}
 
@@ -597,6 +600,9 @@ func TestLiveCNMCEndpoints(t *testing.T) {
 		if res.UpstreamTotal < 10 || res.Count == 0 {
 			t.Fatalf("unexpected electricity result: upstream=%d count=%d", res.UpstreamTotal, res.Count)
 		}
+		if res.Offers[0].FirstYearEUR == nil {
+			t.Fatalf("expected non-nil first_year_eur on cheapest electricity offer: %+v", res.Offers[0])
+		}
 		t.Logf("cheapest electricity offer: %s (%s) = %.2f EUR", res.Offers[0].OfferName, res.Offers[0].Supplier, *res.Offers[0].FirstYearEUR)
 	})
 
@@ -612,6 +618,9 @@ func TestLiveCNMCEndpoints(t *testing.T) {
 		}
 		if res.UpstreamTotal < 5 || res.Count == 0 {
 			t.Fatalf("unexpected gas result: upstream=%d count=%d", res.UpstreamTotal, res.Count)
+		}
+		if res.Offers[0].FirstYearEUR == nil {
+			t.Fatalf("expected non-nil first_year_eur on cheapest gas offer: %+v", res.Offers[0])
 		}
 		t.Logf("cheapest gas offer: %s (%s) = %.2f EUR", res.Offers[0].OfferName, res.Offers[0].Supplier, *res.Offers[0].FirstYearEUR)
 	})

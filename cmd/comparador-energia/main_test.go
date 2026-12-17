@@ -11,7 +11,9 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func buildTestBinary(t *testing.T) string {
@@ -140,5 +142,81 @@ func TestMainBrokenStdoutPipeExits1InsteadOfSIGPIPE(t *testing.T) {
 				t.Fatalf("expected error diagnostics on stderr for broken stdout pipe")
 			}
 		})
+	}
+}
+
+func TestMainSIGTERMTerminatesStuckStdoutPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM semantics apply on Unix")
+	}
+	bin := buildTestBinary(t)
+
+	// Return a large (~256 KiB) valid params payload that overflows an undrained OS pipe buffer (~64 KiB).
+	var payload strings.Builder
+	payload.WriteString("[")
+	val := strings.Repeat("A", 1024)
+	for i := 0; i < 300; i++ {
+		if i > 0 {
+			payload.WriteByte(',')
+		}
+		payload.WriteString(`{"grupo":"G","nombre":"P","valor":"` + val + `"}`)
+	}
+	payload.WriteString("]")
+	bodyBytes := []byte(payload.String())
+
+	served := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bodyBytes)
+		select {
+		case served <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	cmd := exec.Command(bin, "params", "--date", "2026-12-17", "--limit", "300")
+	cmd.Env = append(os.Environ(), "COMPARADOR_ENERGIA_BASE_URL="+srv.URL)
+	cmd.Stdout = w
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	// Close parent's write end so only child holds it, keep read end open & undrained so child blocks in write(1,...).
+	_ = w.Close()
+
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("timed out waiting for HTTP response")
+	}
+	// Give child brief moment to enter blocked stdout write.
+	time.Sleep(150 * time.Millisecond)
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("Signal(SIGTERM): %v", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+
+	select {
+	case err := <-waitDone:
+		if err == nil {
+			t.Fatalf("expected non-zero exit after SIGTERM on stuck stdout pipe, got exit 0")
+		}
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("process survived SIGTERM while blocked on undrained stdout pipe (M13)")
 	}
 }

@@ -233,7 +233,7 @@ func (a *App) runElectricity(ctx context.Context, args []string) int {
 	}
 
 	if powerStr != "" {
-		v, err := parseStrictDecimal(powerStr, "power")
+		v, err := cnmc.ParseStrictPowerKW(powerStr, "--power")
 		if err != nil {
 			return writeError(a.Stderr, human, err)
 		}
@@ -241,14 +241,14 @@ func (a *App) runElectricity(ctx context.Context, args []string) int {
 		opts.PowerSet = true
 	}
 	if powerP1Str != "" {
-		v, err := parseStrictDecimal(powerP1Str, "power-p1")
+		v, err := cnmc.ParseStrictPowerKW(powerP1Str, "--power-p1")
 		if err != nil {
 			return writeError(a.Stderr, human, err)
 		}
 		opts.PowerP1KW = &v
 	}
 	if powerP2Str != "" {
-		v, err := parseStrictDecimal(powerP2Str, "power-p2")
+		v, err := cnmc.ParseStrictPowerKW(powerP2Str, "--power-p2")
 		if err != nil {
 			return writeError(a.Stderr, human, err)
 		}
@@ -292,6 +292,9 @@ func (a *App) runElectricity(ctx context.Context, args []string) int {
 	defer cancel()
 	res, err := a.Client.CompareElectricity(reqCtx, opts)
 	if err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+	if err := reqCtx.Err(); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
@@ -394,6 +397,9 @@ func (a *App) runGas(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
+	if err := reqCtx.Err(); err != nil {
+		return writeError(a.Stderr, human, err)
+	}
 	if human {
 		if err := renderGasHuman(a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
@@ -483,6 +489,9 @@ func (a *App) runOffers(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
+	if err := reqCtx.Err(); err != nil {
+		return writeError(a.Stderr, human, err)
+	}
 	if human {
 		if err := renderOffersHuman(a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
@@ -562,6 +571,9 @@ func (a *App) runParams(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
+	if err := reqCtx.Err(); err != nil {
+		return writeError(a.Stderr, human, err)
+	}
 	if human {
 		if err := renderParamsHuman(a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
@@ -599,6 +611,9 @@ func (a *App) runPVPCDate(ctx context.Context, args []string) int {
 	defer cancel()
 	res, err := a.Client.LatestPVPCDate(reqCtx)
 	if err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+	if err := reqCtx.Err(); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
@@ -646,6 +661,9 @@ func (a *App) runProvinces(ctx context.Context, args []string) int {
 	defer cancel()
 	res, err := a.Client.ListProvinces(reqCtx, query)
 	if err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+	if err := reqCtx.Err(); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
@@ -696,21 +714,6 @@ func parseStrictBase10Int(raw, flagName string) (int, error) {
 	return v, nil
 }
 
-func parseStrictDecimal(raw, flagName string) (float64, error) {
-	if cnmc.HasInvalidInputText(raw) {
-		return 0, &cnmc.ValidationError{Message: fmt.Sprintf("invalid --%s: contains invalid UTF-8 or control characters", flagName)}
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, &cnmc.ValidationError{Message: fmt.Sprintf("--%s must not be empty", flagName)}
-	}
-	_, v, err := cnmc.ParseBoundedJSONDecimal([]byte(trimmed))
-	if err != nil {
-		return 0, &cnmc.ValidationError{Message: fmt.Sprintf("invalid --%s %q: expected decimal number", flagName, raw)}
-	}
-	return v, nil
-}
-
 // EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--").
 func EffectiveHumanFlag(args []string) bool {
 	human := false
@@ -739,6 +742,7 @@ func canonicalFlagName(tok string) string {
 func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
+	seenFlags := map[string]bool{}
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -756,19 +760,28 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 		if eq := strings.IndexByte(tok, '='); eq >= 0 {
 			name := tok[:eq]
 			val := tok[eq+1:]
+			canon := canonicalFlagName(name)
 			if valFlags[name] {
+				if seenFlags[canon] {
+					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+				}
+				seenFlags[canon] = true
 				if !utf8.ValidString(val) {
-					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(name))}
+					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canon)}
 				}
 				if strings.TrimSpace(val) == "" {
-					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(name))}
+					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s must not be empty", canon)}
 				}
 				flagArgs = append(flagArgs, tok)
 				continue
 			}
 			if boolFlags[name] {
+				if seenFlags[canon] {
+					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+				}
+				seenFlags[canon] = true
 				if _, err := strconv.ParseBool(val); err != nil {
-					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("invalid boolean value %q for %s", val, canonicalFlagName(name))}
+					return nil, &cnmc.ValidationError{Message: fmt.Sprintf("invalid boolean value %q for %s", val, canon)}
 				}
 				flagArgs = append(flagArgs, tok)
 				continue
@@ -776,10 +789,20 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 			return nil, &cnmc.ValidationError{Message: fmt.Sprintf("unknown flag %q", name)}
 		}
 		if boolFlags[tok] {
+			canon := canonicalFlagName(tok)
+			if seenFlags[canon] {
+				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+			}
+			seenFlags[canon] = true
 			flagArgs = append(flagArgs, tok)
 			continue
 		}
 		if valFlags[tok] {
+			canon := canonicalFlagName(tok)
+			if seenFlags[canon] {
+				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+			}
+			seenFlags[canon] = true
 			if i+1 >= len(args) {
 				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("flag %s requires a value", tok)}
 			}
@@ -788,10 +811,10 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
 			}
 			if !utf8.ValidString(next) {
-				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(tok))}
+				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canon)}
 			}
 			if strings.TrimSpace(next) == "" {
-				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(tok))}
+				return nil, &cnmc.ValidationError{Message: fmt.Sprintf("%s must not be empty", canon)}
 			}
 			flagArgs = append(flagArgs, tok, next)
 			i++
@@ -826,7 +849,7 @@ Commands:
 
 Common flags:
   --human            Terminal-safe human output (default: JSON for data commands and version; help is text, mcp is JSON-RPC stdio)
-  --timeout <dur>    Request timeout (default: 25s)
+  --timeout <dur>    Network and response-processing deadline (default: 25s)
 
 Exit codes:
   0  Success
@@ -847,13 +870,13 @@ func commandHelpText(cmd string) (string, bool) {
 			"       [--home=true|false] [--include-services] [--include-permanence] [--green-only]\n" +
 			"       [--limit 20] [--offset 0] [--human] [--timeout 25s]\n" +
 			"Compare electricity offers via CNMC's public web comparator (/api/publico/ofertas/electricidad).\n" +
-			"When only --consumption is provided, P1/P2/P3 consumption splits use 29%/26%/45% residential ratios.\n", true
+			"When only --consumption is provided, P1/P2/P3 splits use CNMC's observed 2.0TD default ratios (P2=floor(24.6%), P3=floor(46.8%), P1=remainder).\n", true
 	case "gas":
 		return "Usage: comparador-energia gas --postal-code <01001-52999> [--consumption 6000] [--tariff RL.1|RL.2|RL.3]\n" +
 			"       [--home=true|false] [--include-services] [--include-permanence]\n" +
 			"       [--limit 20] [--offset 0] [--human] [--timeout 25s]\n" +
 			"Compare natural gas offers (including regulated TUR) via CNMC's public web comparator (/api/publico/ofertas/gas).\n" +
-			"When --tariff is omitted, RL.1 (<=5000 kWh), RL.2 (<=15000 kWh), or RL.3 (>15000 kWh) is chosen automatically.\n", true
+			"Supported scope is RL.1 (1-5000 kWh), RL.2 (5001-15000 kWh), and RL.3 (15001-50000 kWh); explicit --tariff must match consumption.\n", true
 	case "offers":
 		return "Usage: comparador-energia offers [--date YYYY-MM-DD|dd/MM/yyyy] [--type electricity|gas|combined]\n" +
 			"       [--query <text>] [--green-only] [--no-permanence] [--limit 20] [--offset 0] [--human] [--timeout 25s]\n" +

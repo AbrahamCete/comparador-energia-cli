@@ -71,7 +71,7 @@ func writeJSON(w io.Writer, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	_, err := w.Write(escapeJSONDisplayControls(buf.Bytes()))
+	_, err := w.Write(cnmc.EscapeJSONDisplayControls(buf.Bytes()))
 	return err
 }
 
@@ -83,9 +83,26 @@ func fallbackDash(s string) string {
 	return c
 }
 
+func fallbackDashPtr(s *string) string {
+	if s == nil {
+		return "-"
+	}
+	return fallbackDash(*s)
+}
+
 func formatEUR(v *float64) string {
 	if v == nil {
 		return "N/D"
+	}
+	return fmt.Sprintf("%.2f EUR", *v)
+}
+
+func formatHistoricalYear2(v *float64) string {
+	if v == nil {
+		return "N/D"
+	}
+	if *v == 0 {
+		return "0.00 (upstr)"
 	}
 	return fmt.Sprintf("%.2f EUR", *v)
 }
@@ -111,11 +128,33 @@ func truncate(s string, max int) string {
 	return string(r[:max-1]) + "…"
 }
 
+func formatCountSummary(count, matching, upstream, discarded, offset int) string {
+	if discarded > 0 {
+		return fmt.Sprintf("Showing %d of %d matching (%d upstream, %d discarded; offset=%d)",
+			count, matching, upstream, discarded, offset)
+	}
+	return fmt.Sprintf("Showing %d of %d matching (%d upstream; offset=%d)",
+		count, matching, upstream, offset)
+}
+
+func writeWarningsAndNotes(buf *bytes.Buffer, upstreamWarnings, warnings, notes []string) {
+	for _, uw := range upstreamWarnings {
+		fmt.Fprintf(buf, "Upstream warning: %s\n", sanitizeText(uw))
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(buf, "Warning: %s\n", sanitizeText(w))
+	}
+	for _, note := range notes {
+		fmt.Fprintf(buf, "Note: %s\n", sanitizeText(note))
+	}
+}
+
 func renderElectricityHuman(w io.Writer, res *cnmc.ElectricityComparisonResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "CNMC Electricity Comparison — CP %s | %s | P1=%.2f kW P2=%.2f kW | %d kWh/yr (P1=%d P2=%d P3=%d)\n",
+	fmt.Fprintf(&buf, "CNMC Electricity Comparison — CP %s | %s | Max=%.2f kW (P1=%.2f P2=%.2f) | %d kWh/yr (P1=%d P2=%d P3=%d)\n",
 		sanitizeText(res.Query.PostalCode),
 		sanitizeText(res.Query.Tariff),
+		res.Query.PowerMaxKW,
 		res.Query.PowerP1KW,
 		res.Query.PowerP2KW,
 		res.Query.ConsumptionAnnualKWh,
@@ -123,28 +162,46 @@ func renderElectricityHuman(w io.Writer, res *cnmc.ElectricityComparisonResult) 
 		res.Query.ConsumptionP2KWh,
 		res.Query.ConsumptionP3KWh,
 	)
-	fmt.Fprintf(&buf, "Showing %d of %d matching (%d upstream; offset=%d)\n",
-		res.Count, res.TotalMatching, res.UpstreamTotal, res.Offset)
+	fmt.Fprintln(&buf, formatCountSummary(res.Count, res.TotalMatching, res.UpstreamTotal, res.DiscardedRows, res.Offset))
 	if len(res.Offers) == 0 {
-		fmt.Fprintln(&buf, "No electricity offers match the current filters.")
+		if res.TotalMatching > 0 {
+			fmt.Fprintf(&buf, "No electricity offers on this page (offset %d reaches or exceeds %d matching).\n", res.Offset, res.TotalMatching)
+		} else {
+			fmt.Fprintln(&buf, "No electricity offers match the current filters.")
+		}
 	} else {
-		fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-5s  %-5s  %-26s  %s\n",
-			"YEAR 1", "YEAR 2", "TYPE", "GREEN", "PEN.", "SUPPLIER", "OFFER")
+		fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-5s  %-4s  %-4s  %-22s  %-32s  %s\n",
+			"YEAR 1", "YEAR 2", "TYPE", "GREEN", "SVC", "PEN.", "SUPPLIER", "OFFER", "VALIDITY")
 		for _, o := range res.Offers {
-			fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-5s  %-5s  %-26s  %s\n",
+			fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-5s  %-4s  %-4s  %-22s  %-32s  %s\n",
 				formatEUR(o.FirstYearEUR),
 				formatEUR(o.SecondYearEUR),
 				truncate(fallbackDash(o.ElectricityType), 6),
 				formatBoolShort(o.GreenEnergy),
+				formatBoolShort(o.AdditionalServices),
 				formatBoolShort(o.HasPenalty),
-				truncate(fallbackDash(o.Supplier), 26),
-				truncate(sanitizeText(o.OfferName), 44),
+				truncate(fallbackDash(o.Supplier), 22),
+				truncate(sanitizeText(o.OfferName), 32),
+				truncate(fallbackDash(o.Validity), 36),
 			)
 		}
 	}
-	for _, note := range res.Notes {
-		fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(note))
+	if len(res.HistoricalReferences) > 0 {
+		fmt.Fprintln(&buf, "\nHistorical Reference (trailing 12m, not ranked with forward offers):")
+		fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-22s  %-36s  %s\n",
+			"TRAILING 12M", "UPSTREAM YR2", "TYPE", "SUPPLIER", "OFFER", "VALIDITY")
+		for _, h := range res.HistoricalReferences {
+			fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-22s  %-36s  %s\n",
+				formatEUR(h.FirstYearEUR),
+				formatHistoricalYear2(h.SecondYearEUR),
+				truncate(fallbackDash(h.ElectricityType), 6),
+				truncate(fallbackDash(h.Supplier), 22),
+				truncate(sanitizeText(h.OfferName), 36),
+				truncate(fallbackDash(h.Validity), 36),
+			)
+		}
 	}
+	writeWarningsAndNotes(&buf, res.UpstreamWarnings, res.Warnings, res.Notes)
 	fmt.Fprintf(&buf, "Source: %s (%s)\n", sanitizeText(res.Source.Attribution), sanitizeText(res.Source.License))
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -157,27 +214,30 @@ func renderGasHuman(w io.Writer, res *cnmc.GasComparisonResult) error {
 		sanitizeText(res.Query.Tariff),
 		res.Query.ConsumptionAnnualKWh,
 	)
-	fmt.Fprintf(&buf, "Showing %d of %d matching (%d upstream; offset=%d)\n",
-		res.Count, res.TotalMatching, res.UpstreamTotal, res.Offset)
+	fmt.Fprintln(&buf, formatCountSummary(res.Count, res.TotalMatching, res.UpstreamTotal, res.DiscardedRows, res.Offset))
 	if len(res.Offers) == 0 {
-		fmt.Fprintln(&buf, "No gas offers match the current filters.")
+		if res.TotalMatching > 0 {
+			fmt.Fprintf(&buf, "No gas offers on this page (offset %d reaches or exceeds %d matching).\n", res.Offset, res.TotalMatching)
+		} else {
+			fmt.Fprintln(&buf, "No gas offers match the current filters.")
+		}
 	} else {
-		fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-5s  %-28s  %s\n",
-			"YEAR 1", "YEAR 2", "TYPE", "PEN.", "SUPPLIER", "OFFER")
+		fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-4s  %-4s  %-24s  %-32s  %s\n",
+			"YEAR 1", "YEAR 2", "TYPE", "SVC", "PEN.", "SUPPLIER", "OFFER", "VALIDITY")
 		for _, o := range res.Offers {
-			fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-5s  %-28s  %s\n",
+			fmt.Fprintf(&buf, "%-12s  %-12s  %-6s  %-4s  %-4s  %-24s  %-32s  %s\n",
 				formatEUR(o.FirstYearEUR),
 				formatEUR(o.SecondYearEUR),
 				truncate(fallbackDash(o.GasType), 6),
+				formatBoolShort(o.AdditionalServices),
 				formatBoolShort(o.HasPenalty),
-				truncate(fallbackDash(o.Supplier), 28),
-				truncate(sanitizeText(o.OfferName), 44),
+				truncate(fallbackDash(o.Supplier), 24),
+				truncate(sanitizeText(o.OfferName), 32),
+				truncate(fallbackDash(o.Validity), 36),
 			)
 		}
 	}
-	for _, note := range res.Notes {
-		fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(note))
-	}
+	writeWarningsAndNotes(&buf, res.UpstreamWarnings, res.Warnings, res.Notes)
 	fmt.Fprintf(&buf, "Source: %s (%s)\n", sanitizeText(res.Source.Attribution), sanitizeText(res.Source.License))
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -185,30 +245,35 @@ func renderGasHuman(w io.Writer, res *cnmc.GasComparisonResult) error {
 
 func renderOffersHuman(w io.Writer, res *cnmc.OffersResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "CNMC Active Offers Catalog — %s (showing %d of %d matching, %d upstream; offset=%d)\n",
-		sanitizeText(res.Date), res.Count, res.TotalMatching, res.UpstreamTotal, res.Offset)
+	fmt.Fprintf(&buf, "CNMC Active Offers Catalog — %s (%s)\n",
+		sanitizeText(res.Date),
+		formatCountSummary(res.Count, res.TotalMatching, res.UpstreamTotal, res.DiscardedRows, res.Offset))
 	if len(res.Offers) == 0 {
-		fmt.Fprintln(&buf, "No catalog offers match the current filters.")
+		if res.TotalMatching > 0 {
+			fmt.Fprintf(&buf, "No catalog offers on this page (offset %d reaches or exceeds %d matching).\n", res.Offset, res.TotalMatching)
+		} else {
+			fmt.Fprintln(&buf, "No catalog offers match the current filters.")
+		}
 	} else {
-		fmt.Fprintf(&buf, "%-11s  %-8s  %-20s  %-38s  %s\n",
-			"TYPE", "STATUS", "COMPANY/BRAND", "OFFER", "URL")
+		fmt.Fprintf(&buf, "%-11s  %-8s  %-4s  %-18s  %-32s  %-28s  %s\n",
+			"TYPE", "STATUS", "SVC", "COMPANY/BRAND", "OFFER", "ELIGIBILITY", "URL")
 		for _, o := range res.Offers {
 			issuer := o.Company
 			if issuer == "" {
 				issuer = o.Brand
 			}
-			fmt.Fprintf(&buf, "%-11s  %-8s  %-20s  %-38s  %s\n",
+			fmt.Fprintf(&buf, "%-11s  %-8s  %-4s  %-18s  %-32s  %-28s  %s\n",
 				truncate(fallbackDash(o.OfferType), 11),
 				truncate(fallbackDash(o.Status), 8),
-				truncate(fallbackDash(issuer), 20),
-				truncate(sanitizeText(o.OfferName), 38),
-				truncate(fallbackDash(o.OfferURL), 42),
+				formatBoolShort(o.MandatoryServices),
+				truncate(fallbackDash(issuer), 18),
+				truncate(sanitizeText(o.OfferName), 32),
+				truncate(fallbackDash(o.Eligibility), 28),
+				truncate(fallbackDash(o.OfferURL), 36),
 			)
 		}
 	}
-	for _, note := range res.Notes {
-		fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(note))
-	}
+	writeWarningsAndNotes(&buf, nil, res.Warnings, res.Notes)
 	fmt.Fprintf(&buf, "Source: %s (%s)\n", sanitizeText(res.Source.Attribution), sanitizeText(res.Source.License))
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -216,10 +281,15 @@ func renderOffersHuman(w io.Writer, res *cnmc.OffersResult) error {
 
 func renderParamsHuman(w io.Writer, res *cnmc.ParamsResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "CNMC Regulatory Parameters — %s (showing %d of %d matching, %d upstream; offset=%d)\n",
-		sanitizeText(res.Date), res.Count, res.TotalMatching, res.UpstreamTotal, res.Offset)
+	fmt.Fprintf(&buf, "CNMC Regulatory Parameters — %s (%s)\n",
+		sanitizeText(res.Date),
+		formatCountSummary(res.Count, res.TotalMatching, res.UpstreamTotal, res.DiscardedRows, res.Offset))
 	if len(res.Params) == 0 {
-		fmt.Fprintln(&buf, "No regulatory parameters match the current filters.")
+		if res.TotalMatching > 0 {
+			fmt.Fprintf(&buf, "No regulatory parameters on this page (offset %d reaches or exceeds %d matching).\n", res.Offset, res.TotalMatching)
+		} else {
+			fmt.Fprintln(&buf, "No regulatory parameters match the current filters.")
+		}
 	} else {
 		fmt.Fprintf(&buf, "%-18s  %-34s  %-22s  %s\n", "GROUP", "NAME", "VALUE", "PARSED")
 		for _, p := range res.Params {
@@ -230,11 +300,12 @@ func renderParamsHuman(w io.Writer, res *cnmc.ParamsResult) error {
 			fmt.Fprintf(&buf, "%-18s  %-34s  %-22s  %s\n",
 				truncate(fallbackDash(p.Group), 18),
 				truncate(sanitizeText(p.Name), 34),
-				truncate(fallbackDash(p.ValueRaw), 22),
+				truncate(fallbackDashPtr(p.ValueRaw), 22),
 				parsed,
 			)
 		}
 	}
+	writeWarningsAndNotes(&buf, nil, res.Warnings, nil)
 	fmt.Fprintf(&buf, "Source: %s (%s)\n", sanitizeText(res.Source.Attribution), sanitizeText(res.Source.License))
 	_, err := w.Write(buf.Bytes())
 	return err

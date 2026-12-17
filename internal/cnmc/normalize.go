@@ -28,13 +28,18 @@ const (
 	MaxPower20TDKW                = 15.0
 	MinConsumptionKWh             = 1
 	MaxElectricityConsumptionKWh  = 100000
-	MaxGasConsumptionKWh          = 500000
+	MaxGasConsumptionKWh          = 50000
 	MinCalendarYear               = 2000
 	MaxCalendarYear               = 2100
-	elecSplitModeEstimated        = "estimated_default_29_26_45"
+	elecSplitModeEstimated        = "estimated_cnmc_20td_28.6_24.6_46.8"
 	elecSplitModeExplicit         = "explicit"
 	gasTariffModeAuto             = "auto_from_consumption"
 	gasTariffModeExplicit         = "explicit"
+)
+
+var (
+	minPowerRat = big.NewRat(1, 10) // exact 0.1 kW
+	maxPowerRat = big.NewRat(15, 1) // exact 15.0 kW
 )
 
 // HasInvalidInputText reports whether s contains invalid UTF-8, any Unicode control character
@@ -138,33 +143,53 @@ func NormalizeElectricityTariff(raw string) (string, int, error) {
 	}
 }
 
+// GasBandForConsumption returns the canonical Spanish gas access tariff (RL.1..RL.3)
+// and CNMC code for an annual consumption within the supported RL.1-RL.3 scope (1..50000 kWh/year).
+func GasBandForConsumption(consumptionKWh int) (string, int, error) {
+	if consumptionKWh < MinConsumptionKWh || consumptionKWh > MaxGasConsumptionKWh {
+		return "", 0, &ValidationError{Message: fmt.Sprintf("invalid consumption %d: supported RL.1-RL.3 gas scope is %d..%d kWh/year (higher bands RL.4/RL.5 are outside supported scope)", consumptionKWh, MinConsumptionKWh, MaxGasConsumptionKWh)}
+	}
+	switch {
+	case consumptionKWh <= 5000:
+		return "RL.1", 1, nil
+	case consumptionKWh <= 15000:
+		return "RL.2", 2, nil
+	default:
+		return "RL.3", 3, nil
+	}
+}
+
 // NormalizeGasTariff canonicalizes a gas access tariff and returns (canonicalLabel, cnmcCode, mode, error).
-// When raw is empty, the tariff is selected automatically from consumptionKWh (<=5000: RL.1, <=15000: RL.2, >15000: RL.3).
+// When raw is empty, the tariff is selected automatically from consumptionKWh (<=5000: RL.1, <=15000: RL.2, <=50000: RL.3).
+// When raw is explicitly provided, it must be compatible with the consumption band.
 func NormalizeGasTariff(raw string, consumptionKWh int) (string, int, string, error) {
 	if HasInvalidInputText(raw) {
 		return "", 0, "", &ValidationError{Message: "invalid tariff: must be valid UTF-8 without control characters"}
 	}
+	expectedLabel, expectedCode, err := GasBandForConsumption(consumptionKWh)
+	if err != nil {
+		return "", 0, "", err
+	}
 	t := strings.ToUpper(strings.TrimSpace(raw))
 	if t == "" {
-		switch {
-		case consumptionKWh <= 5000:
-			return "RL.1", 1, gasTariffModeAuto, nil
-		case consumptionKWh <= 15000:
-			return "RL.2", 2, gasTariffModeAuto, nil
-		default:
-			return "RL.3", 3, gasTariffModeAuto, nil
-		}
+		return expectedLabel, expectedCode, gasTariffModeAuto, nil
 	}
+	var label string
+	var code int
 	switch t {
 	case "RL.1", "RL1", "1":
-		return "RL.1", 1, gasTariffModeExplicit, nil
+		label, code = "RL.1", 1
 	case "RL.2", "RL2", "2":
-		return "RL.2", 2, gasTariffModeExplicit, nil
+		label, code = "RL.2", 2
 	case "RL.3", "RL3", "3":
-		return "RL.3", 3, gasTariffModeExplicit, nil
+		label, code = "RL.3", 3
 	default:
 		return "", 0, "", &ValidationError{Message: fmt.Sprintf("invalid gas tariff %q: expected RL.1, RL.2, or RL.3", raw)}
 	}
+	if label != expectedLabel {
+		return "", 0, "", &ValidationError{Message: fmt.Sprintf("gas tariff %s is incompatible with annual consumption %d kWh/year (expected %s; supported bands: RL.1 <=5000, RL.2 5001-15000, RL.3 15001-50000)", label, consumptionKWh, expectedLabel)}
+	}
+	return label, code, gasTariffModeExplicit, nil
 }
 
 // NormalizeOfferType canonicalizes an offer type filter ("electricity", "gas", "combined", or "").
@@ -214,7 +239,38 @@ func validateOptionalTextFilter(raw, fieldName string) error {
 	if strings.TrimSpace(raw) == "" {
 		return &ValidationError{Message: fmt.Sprintf("invalid %s: must not be blank", fieldName)}
 	}
+	if foldText(raw) == "" {
+		return &ValidationError{Message: fmt.Sprintf("invalid %s: must contain at least one letter or digit", fieldName)}
+	}
 	return nil
+}
+
+// ValidatePowerRat validates an exact rational power value against [0.1, 15.0] kW for 2.0TD
+// before float64 rounding could push an out-of-range input back into range.
+func ValidatePowerRat(rat *big.Rat, v float64, name string) error {
+	if rat == nil || math.IsNaN(v) || math.IsInf(v, 0) || rat.Cmp(minPowerRat) < 0 || rat.Cmp(maxPowerRat) > 0 {
+		return &ValidationError{Message: fmt.Sprintf("invalid %s: must be between %.1f and %.1f kW for 2.0TD", name, MinPowerKW, MaxPower20TDKW)}
+	}
+	return nil
+}
+
+// ParseStrictPowerKW parses a strict decimal string and checks exact rational bounds [0.1, 15.0] kW.
+func ParseStrictPowerKW(raw, name string) (float64, error) {
+	if HasInvalidInputText(raw) {
+		return 0, &ValidationError{Message: fmt.Sprintf("invalid %s: contains invalid UTF-8 or control characters", name)}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, &ValidationError{Message: fmt.Sprintf("%s must not be empty", name)}
+	}
+	rat, v, err := ParseBoundedJSONDecimal([]byte(trimmed))
+	if err != nil {
+		return 0, &ValidationError{Message: fmt.Sprintf("invalid %s %q: expected decimal number", name, raw)}
+	}
+	if err := ValidatePowerRat(rat, v, name); err != nil {
+		return 0, err
+	}
+	return v, nil
 }
 
 func validatePowerKW(v float64, name string) error {
@@ -269,8 +325,11 @@ func ResolveElectricityOptions(opts ElectricityOptions) (ElectricityQueryEcho, e
 		cP1 = *opts.ConsumptionP1KWh
 		cP2 = *opts.ConsumptionP2KWh
 		cP3 = *opts.ConsumptionP3KWh
-		if cP1 < 0 || cP2 < 0 || cP3 < 0 {
-			return ElectricityQueryEcho{}, &ValidationError{Message: "consumption period values (p1, p2, p3) must be >= 0"}
+		if cP1 < 0 || cP2 < 0 || cP3 < 0 ||
+			cP1 > MaxElectricityConsumptionKWh ||
+			cP2 > MaxElectricityConsumptionKWh ||
+			cP3 > MaxElectricityConsumptionKWh {
+			return ElectricityQueryEcho{}, &ValidationError{Message: fmt.Sprintf("each consumption period (p1, p2, p3) must be between 0 and %d kWh/year", MaxElectricityConsumptionKWh)}
 		}
 		sum := cP1 + cP2 + cP3
 		if sum < MinConsumptionKWh || sum > MaxElectricityConsumptionKWh {
@@ -289,12 +348,11 @@ func ResolveElectricityOptions(opts ElectricityOptions) (ElectricityQueryEcho, e
 		if annual < MinConsumptionKWh || annual > MaxElectricityConsumptionKWh {
 			return ElectricityQueryEcho{}, &ValidationError{Message: fmt.Sprintf("invalid consumption %d: must be between %d and %d kWh/year", annual, MinConsumptionKWh, MaxElectricityConsumptionKWh)}
 		}
-		cP1 = int(math.Round(float64(annual) * 0.29))
-		cP2 = int(math.Round(float64(annual) * 0.26))
-		cP3 = annual - cP1 - cP2
-		if cP3 < 0 {
-			cP3 = 0
-		}
+		// Match CNMC's observed 2.0TD web comparator default split using exact integer arithmetic:
+		// P2 = floor(24.6%), P3 = floor(46.8%), P1 = remainder (~28.6%). For 2600 kWh -> 745/639/1216.
+		cP2 = (annual * 246) / 1000
+		cP3 = (annual * 468) / 1000
+		cP1 = annual - cP2 - cP3
 		splitMode = elecSplitModeEstimated
 	}
 
@@ -305,10 +363,13 @@ func ResolveElectricityOptions(opts ElectricityOptions) (ElectricityQueryEcho, e
 		return ElectricityQueryEcho{}, &ValidationError{Message: fmt.Sprintf("invalid offset %d: must be between 0 and %d", opts.Offset, MaxComparatorOffset)}
 	}
 
+	maxPower := math.Max(p1KW, p2KW)
+
 	return ElectricityQueryEcho{
 		PostalCode:           cp,
 		Tariff:               tariffLabel,
 		TariffCode:           tariffCode,
+		PowerMaxKW:           maxPower,
 		PowerP1KW:            p1KW,
 		PowerP2KW:            p2KW,
 		ConsumptionAnnualKWh: annual,
@@ -330,9 +391,6 @@ func ResolveGasOptions(opts GasOptions) (GasQueryEcho, error) {
 		return GasQueryEcho{}, err
 	}
 	consumption := opts.ConsumptionKWh
-	if consumption < MinConsumptionKWh || consumption > MaxGasConsumptionKWh {
-		return GasQueryEcho{}, &ValidationError{Message: fmt.Sprintf("invalid consumption %d: must be between %d and %d kWh/year", consumption, MinConsumptionKWh, MaxGasConsumptionKWh)}
-	}
 	tariffLabel, tariffCode, mode, err := NormalizeGasTariff(opts.Tariff, consumption)
 	if err != nil {
 		return GasQueryEcho{}, err
@@ -574,6 +632,87 @@ func foldText(s string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func normalizeValueToken(s string) string {
+	t := strings.ToLower(strings.TrimSpace(s))
+	// Canonicalize Spanish comma decimals to dot decimals when flanked by digits.
+	var b strings.Builder
+	b.Grow(len(t))
+	for i := 0; i < len(t); i++ {
+		if t[i] == ',' && i > 0 && i+1 < len(t) && t[i-1] >= '0' && t[i-1] <= '9' && t[i+1] >= '0' && t[i+1] <= '9' {
+			b.WriteByte('.')
+			continue
+		}
+		b.WriteByte(t[i])
+	}
+	return b.String()
+}
+
+func hasSignificantSignOrDecimal(raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return false
+	}
+	if t[0] == '-' || t[0] == '+' {
+		return true
+	}
+	for i := 1; i+1 < len(t); i++ {
+		if (t[i] == ',' || t[i] == '.') && t[i-1] >= '0' && t[i-1] <= '9' && t[i+1] >= '0' && t[i+1] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesParamQuery(p RegulatoryParam, rawQuery string) bool {
+	trimmedQ := strings.TrimSpace(rawQuery)
+	if trimmedQ == "" {
+		return true
+	}
+	valStr := ""
+	if p.ValueRaw != nil {
+		valStr = *p.ValueRaw
+	}
+	if hasSignificantSignOrDecimal(trimmedQ) {
+		if qNum, ok := ParseSpanishFloat(trimmedQ); ok {
+			if p.ValueNumeric != nil && *p.ValueNumeric == *qNum {
+				return true
+			}
+			// Also allow exact sign-preserving substring match on raw value / name / group
+			// without erasing '-' or decimal separators.
+			normQ := normalizeValueToken(trimmedQ)
+			normVal := normalizeValueToken(valStr)
+			if normQ != "" && strings.Contains(normVal, normQ) {
+				// Prevent unsigned "0.5" from matching "-0.5" when preceded by '-'.
+				if normQ[0] != '-' && normQ[0] != '+' {
+					idx := strings.Index(normVal, normQ)
+					if idx == 0 || normVal[idx-1] != '-' {
+						return true
+					}
+				} else {
+					return true
+				}
+			}
+			return strings.Contains(strings.ToLower(p.Name), strings.ToLower(trimmedQ)) ||
+				strings.Contains(strings.ToLower(p.Group), strings.ToLower(trimmedQ))
+		}
+		// Non-numeric query containing sign/decimal (e.g. "2.0TD" or "PEAJES-1"):
+		// match sign/decimal-preserving substring first, plus folded match if no leading sign.
+		normQ := normalizeValueToken(trimmedQ)
+		if strings.Contains(normalizeValueToken(p.Name+" "+p.Group+" "+valStr), normQ) {
+			return true
+		}
+		if trimmedQ[0] == '-' || trimmedQ[0] == '+' {
+			return false
+		}
+	}
+	queryFold := foldText(trimmedQ)
+	if queryFold == "" {
+		return false
+	}
+	haystack := foldText(p.Name + " " + p.Group + " " + valStr)
+	return strings.Contains(haystack, queryFold)
 }
 
 func sortComparatorOffers(offers []ComparatorOffer) {

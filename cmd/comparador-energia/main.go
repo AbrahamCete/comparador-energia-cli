@@ -52,10 +52,35 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// M13: Restore default signal disposition immediately upon first signal so a second signal
+	// terminates immediately, and enforce a bounded shutdown deadline in case stdout is stuck
+	// in a blocking write on an undrained pipe.
+	isMCP := len(os.Args) > 1 && os.Args[1] == "mcp"
+	grace := 300 * time.Millisecond
+	if isMCP {
+		grace = 1500 * time.Millisecond
+	}
+	appDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			stop()
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case <-appDone:
+			case <-timer.C:
+				os.Exit(cli.ExitUpstream)
+			}
+		case <-appDone:
+		}
+	}()
+
 	var opts []cnmc.ClientOption
 	if rawEnvURL, ok := os.LookupEnv("COMPARADOR_ENERGIA_BASE_URL"); ok {
 		validated, err := cnmc.ValidateLoopbackBaseURL(rawEnvURL)
 		if err != nil {
+			close(appDone)
 			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
 		}
 		opts = append(opts, cnmc.WithBaseURL(validated))
@@ -72,5 +97,7 @@ func main() {
 			return mcp.ServeStdio(ctx, c, ver, in, out)
 		},
 	}
-	os.Exit(app.Run(ctx, os.Args[1:]))
+	code := app.Run(ctx, os.Args[1:])
+	close(appDone)
+	os.Exit(code)
 }

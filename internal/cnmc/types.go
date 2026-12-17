@@ -7,14 +7,17 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
 	// SourceProvider identifies the official Spanish energy market regulator.
 	SourceProvider = "CNMC (Comisión Nacional de los Mercados y la Competencia)"
-	// SourceLicense is the CNMC Energy Offers Comparator open data license.
+	// SourceLicense is the CNMC OpenAPI v3 documented open data license (/APIPublica/*).
 	SourceLicense = "CC BY-SA 4.0"
-	// SourceAttributionText is the required CC BY-SA 4.0 attribution string.
+	// SourceLicensePublicWeb qualifies licensing for public web comparator endpoints not listed in /api/v3/api-docs.
+	SourceLicensePublicWeb = "CNMC public web comparator (CC BY-SA 4.0 is documented in /api/v3/api-docs for /APIPublica/*; verify CNMC portal terms for /publico/*)"
+	// SourceAttributionText is the required CNMC attribution string.
 	SourceAttributionText = "CNMC, Comparador de Ofertas de Energía (https://comparador.cnmc.gob.es)"
 	// SourcePortalURL is the public comparator portal URL.
 	SourcePortalURL = "https://comparador.cnmc.gob.es"
@@ -24,8 +27,20 @@ const (
 	// EndpointTypePublicWeb denotes public unauthenticated JSON endpoints powering CNMC's web comparator.
 	EndpointTypePublicWeb = "public_web"
 
-	// PVPCSecondYearNote clarifies why PVPC offers report 0 for second-year cost upstream.
-	PVPCSecondYearNote = "PVPC regulated tariff estimates are based on trailing 12-month historical hourly prices; upstream reports second_year_eur as 0 for PVPC."
+	// TransportLocalLoopbackOverride marks responses obtained via a loopback test override without exposing its URL.
+	TransportLocalLoopbackOverride = "local_loopback_override"
+
+	// PriceBasisHistoricalTrailing12M identifies retrospective trailing 12-month reference rows (e.g. historical PVPC).
+	PriceBasisHistoricalTrailing12M = "historical_trailing_12m"
+	// PriceBasisProspectiveRegulated identifies forward regulated comparator rows (e.g. prospective PVPC/COR or TUR).
+	PriceBasisProspectiveRegulated = "prospective_regulated"
+	// PriceBasisProspectiveCommercial identifies forward free-market commercial offers.
+	PriceBasisProspectiveCommercial = "prospective_commercial"
+
+	// PVPCSecondYearNote clarifies when an upstream historical PVPC row reports 0 for second-year cost.
+	PVPCSecondYearNote = "Historical PVPC reference reflects trailing 12-month prices; upstream reported second_year_eur as 0 for this historical row (not a forward year-2 quote)."
+	// PVPCRegulatedEligibilityNote clarifies that returned regulated rows do not establish statutory eligibility.
+	PVPCRegulatedEligibilityNote = "Regulated PVPC/COR rows returned by CNMC do not establish consumer eligibility; statutory requirements (including <= 10 kW contracted power in every period) must be verified independently."
 	// NullCompanyNote clarifies honest omission when upstream /APIPublica/ofertas sends null company fields.
 	NullCompanyNote = "Upstream /APIPublica/ofertas frequently omits nombreEmpresa (null) and nombreMarca (null); absent values are omitted rather than fabricated."
 )
@@ -39,7 +54,7 @@ var ValidGasTariffs = []string{"RL.1", "RL.2", "RL.3"}
 // ValidOfferTypes lists canonical supply-type filters for /APIPublica/ofertas.
 var ValidOfferTypes = []string{"electricity", "gas", "combined"}
 
-// SourceAttribution provides transparent provenance and CC BY-SA 4.0 attribution metadata.
+// SourceAttribution provides transparent provenance and endpoint-scoped attribution metadata.
 type SourceAttribution struct {
 	Provider     string `json:"provider"`
 	Dataset      string `json:"dataset"`
@@ -48,17 +63,27 @@ type SourceAttribution struct {
 	License      string `json:"license"`
 	Attribution  string `json:"attribution"`
 	URL          string `json:"url"`
+	Transport    string `json:"transport,omitempty"`
 }
 
-func makeSource(dataset, endpoint, endpointType string) SourceAttribution {
+func makeSource(dataset, endpoint, endpointType string, isLoopback bool) SourceAttribution {
+	license := SourceLicense
+	if endpointType == EndpointTypePublicWeb {
+		license = SourceLicensePublicWeb
+	}
+	transport := ""
+	if isLoopback {
+		transport = TransportLocalLoopbackOverride
+	}
 	return SourceAttribution{
 		Provider:     SourceProvider,
 		Dataset:      dataset,
 		Endpoint:     endpoint,
 		EndpointType: endpointType,
-		License:      SourceLicense,
+		License:      license,
 		Attribution:  SourceAttributionText,
 		URL:          SourcePortalURL,
+		Transport:    transport,
 	}
 }
 
@@ -88,6 +113,7 @@ type ElectricityQueryEcho struct {
 	PostalCode           string  `json:"postal_code"`
 	Tariff               string  `json:"tariff"`
 	TariffCode           int     `json:"tariff_code"`
+	PowerMaxKW           float64 `json:"power_max_kw"`
 	PowerP1KW            float64 `json:"power_p1_kw"`
 	PowerP2KW            float64 `json:"power_p2_kw"`
 	ConsumptionAnnualKWh int     `json:"consumption_annual_kwh"`
@@ -99,6 +125,14 @@ type ElectricityQueryEcho struct {
 	IncludeServices      bool    `json:"include_services"`
 	IncludePermanence    bool    `json:"include_permanence"`
 	GreenOnly            bool    `json:"green_only"`
+}
+
+// EffectiveConsumptionEcho captures period consumption values echoed back by CNMC's comparator.
+type EffectiveConsumptionEcho struct {
+	P1KWh     *float64 `json:"p1_kwh,omitempty"`
+	P2KWh     *float64 `json:"p2_kwh,omitempty"`
+	P3KWh     *float64 `json:"p3_kwh,omitempty"`
+	AnnualKWh *float64 `json:"annual_kwh,omitempty"`
 }
 
 // GasOptions configures a CNMC natural gas offer comparison query.
@@ -134,6 +168,7 @@ type ComparatorOffer struct {
 	OfferName              string   `json:"offer_name"`
 	ElectricityType        string   `json:"electricity_type,omitempty"`
 	GasType                string   `json:"gas_type,omitempty"`
+	PriceBasis             string   `json:"price_basis,omitempty"`
 	FirstYearEUR           *float64 `json:"first_year_eur,omitempty"`
 	SecondYearEUR          *float64 `json:"second_year_eur,omitempty"`
 	Validity               string   `json:"validity,omitempty"`
@@ -150,23 +185,27 @@ type ComparatorOffer struct {
 
 // ElectricityComparisonResult is the normalized response for `CompareElectricity`.
 type ElectricityComparisonResult struct {
-	Query            ElectricityQueryEcho `json:"query"`
-	UpstreamTotal    int                  `json:"upstream_total"`
-	TotalMatching    int                  `json:"total_matching"`
-	Offset           int                  `json:"offset"`
-	Limit            int                  `json:"limit"`
-	Count            int                  `json:"count"`
-	Offers           []ComparatorOffer    `json:"offers"`
-	UpstreamWarnings []string             `json:"upstream_warnings,omitempty"`
-	Warnings         []string             `json:"warnings,omitempty"`
-	Notes            []string             `json:"notes,omitempty"`
-	Source           SourceAttribution    `json:"source"`
+	Query                ElectricityQueryEcho      `json:"query"`
+	EffectiveConsumption *EffectiveConsumptionEcho `json:"effective_consumption,omitempty"`
+	UpstreamTotal        int                       `json:"upstream_total"`
+	DiscardedRows        int                       `json:"discarded_rows"`
+	TotalMatching        int                       `json:"total_matching"`
+	Offset               int                       `json:"offset"`
+	Limit                int                       `json:"limit"`
+	Count                int                       `json:"count"`
+	Offers               []ComparatorOffer         `json:"offers"`
+	HistoricalReferences []ComparatorOffer         `json:"historical_references,omitempty"`
+	UpstreamWarnings     []string                  `json:"upstream_warnings,omitempty"`
+	Warnings             []string                  `json:"warnings,omitempty"`
+	Notes                []string                  `json:"notes,omitempty"`
+	Source               SourceAttribution         `json:"source"`
 }
 
 // GasComparisonResult is the normalized response for `CompareGas`.
 type GasComparisonResult struct {
 	Query            GasQueryEcho      `json:"query"`
 	UpstreamTotal    int               `json:"upstream_total"`
+	DiscardedRows    int               `json:"discarded_rows"`
 	TotalMatching    int               `json:"total_matching"`
 	Offset           int               `json:"offset"`
 	Limit            int               `json:"limit"`
@@ -239,6 +278,7 @@ type OffersResult struct {
 	TypeFilter    string            `json:"type_filter,omitempty"`
 	Query         string            `json:"query,omitempty"`
 	UpstreamTotal int               `json:"upstream_total"`
+	DiscardedRows int               `json:"discarded_rows"`
 	TotalMatching int               `json:"total_matching"`
 	Offset        int               `json:"offset"`
 	Limit         int               `json:"limit"`
@@ -262,7 +302,7 @@ type ParamsOptions struct {
 type RegulatoryParam struct {
 	Group        string   `json:"group,omitempty"`
 	Name         string   `json:"name"`
-	ValueRaw     string   `json:"value_raw,omitempty"`
+	ValueRaw     *string  `json:"value_raw,omitempty"`
 	ValueNumeric *float64 `json:"value_numeric,omitempty"`
 	StartDate    string   `json:"start_date,omitempty"`
 	EndDate      string   `json:"end_date,omitempty"`
@@ -275,6 +315,7 @@ type ParamsResult struct {
 	GroupFilter   string            `json:"group_filter,omitempty"`
 	Query         string            `json:"query,omitempty"`
 	UpstreamTotal int               `json:"upstream_total"`
+	DiscardedRows int               `json:"discarded_rows"`
 	TotalMatching int               `json:"total_matching"`
 	Offset        int               `json:"offset"`
 	Limit         int               `json:"limit"`
@@ -500,6 +541,34 @@ func parseHex4(b []byte) (uint16, bool) {
 		v = (v << 4) | d
 	}
 	return v, true
+}
+
+// EscapeJSONDisplayControls escapes DEL, C1 controls (including U+009B CSI), Unicode BiDi
+// controls (U+061C, U+200E, U+200F, U+202A..U+202E, U+2066..U+2069), and line/paragraph
+// separators (U+2028, U+2029) as RFC 8259 \uXXXX escapes while preserving parsed JSON values.
+func EscapeJSONDisplayControls(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRune(raw[i:])
+		if shouldEscapeDisplayRune(r) {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.Write(raw[i : i+size])
+		}
+		i += size
+	}
+	return out.Bytes()
+}
+
+func shouldEscapeDisplayRune(r rune) bool {
+	return r == 0x7f ||
+		(r >= 0x80 && r <= 0x9f) ||
+		r == 0x061c ||
+		r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x2028 || r == 0x2029
 }
 
 // isStrictJSONNumber checks RFC 8259 §6 number grammar.

@@ -20,7 +20,12 @@ import (
 
 const (
 	defaultProtocolVersion      = "2025-06-18"
-	maxFrameBytes               = 10 << 20 // 10 MiB JSON payload per line (excluding trailing LF/CRLF)
+	maxFrameBytes               = 10 << 20 // 10 MiB JSON input payload per line (excluding trailing LF/CRLF)
+	maxResponseFrameBytes       = 2 << 20  // 2 MiB encoded JSON-RPC output line cap (M11)
+	maxWriterQueueBytes         = 8 << 20  // 8 MiB aggregate queued outbound byte cap (M11)
+	maxReadAheadBytes           = 1 << 20  // 1 MiB bounded stdin read-ahead so EOF is observed under stdout backpressure (M12)
+	maxReadAheadEvents          = 256
+	maxRequestIDBytes           = 256 // Maximum raw JSON-RPC request id token bytes (M11)
 	maxConcurrentToolCalls      = 4
 	maxInflightToolCalls        = 16
 	defaultToolTimeout          = 25 * time.Second
@@ -75,6 +80,12 @@ type readEvent struct {
 	line     []byte
 	tooLarge bool
 	err      error
+}
+
+type outboundFrame struct {
+	payload  []byte
+	canceled *atomic.Bool
+	onDone   func()
 }
 
 type inflightEntry struct {
@@ -137,45 +148,172 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 		return fatalWriteErr
 	}
 
-	outCh := make(chan []byte, writerQueueCapacity)
+	outCh := make(chan outboundFrame, writerQueueCapacity)
 	writerDone := make(chan struct{})
+
+	var queueMu sync.Mutex
+	queuedBytes := 0
+	queueWake := make(chan struct{}, 1)
+	notifyQueueWake := func() {
+		select {
+		case queueWake <- struct{}{}:
+		default:
+		}
+	}
+
+	stdinEOF := make(chan struct{})
+	eofDrainExpired := make(chan struct{})
 	go func() {
-		defer close(writerDone)
-		for payload := range outCh {
-			if _, err := stdout.Write(payload); err != nil {
-				setWriteErr(err)
-				sessionCancel()
-				return
+		select {
+		case <-stdinEOF:
+			timer := time.NewTimer(opts.eofDrainTimeout)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				close(eofDrainExpired)
+			case <-sessionCtx.Done():
 			}
+		case <-sessionCtx.Done():
 		}
 	}()
 
-	send := func(resp rpcResponse) error {
-		if err := getWriteErr(); err != nil {
-			return err
+	go func() {
+		defer close(writerDone)
+		for frame := range outCh {
+			skip := frame.canceled != nil && frame.canceled.Load()
+			if !skip && getWriteErr() == nil {
+				if _, err := stdout.Write(frame.payload); err != nil {
+					setWriteErr(err)
+					sessionCancel()
+				}
+			}
+			if frame.onDone != nil {
+				frame.onDone()
+			}
+			queueMu.Lock()
+			queuedBytes -= len(frame.payload)
+			if queuedBytes < 0 {
+				queuedBytes = 0
+			}
+			queueMu.Unlock()
+			notifyQueueWake()
 		}
+	}()
+
+	encodeFrame := func(resp rpcResponse) ([]byte, error) {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(resp); err != nil {
+			return nil, err
+		}
+		payload := cnmc.EscapeJSONDisplayControls(buf.Bytes())
+		if len(payload) > maxResponseFrameBytes {
+			fallback := toolJSONResponse(resp.ID, map[string]any{
+				"error": map[string]any{
+					"code":    "response_too_large",
+					"message": fmt.Sprintf("response exceeded %d-byte output limit; retry with a smaller limit or narrower filter", maxResponseFrameBytes),
+				},
+			}, true)
+			buf.Reset()
+			enc2 := json.NewEncoder(&buf)
+			enc2.SetEscapeHTML(false)
+			if err := enc2.Encode(fallback); err != nil {
+				return nil, err
+			}
+			payload = cnmc.EscapeJSONDisplayControls(buf.Bytes())
+		}
+		return payload, nil
+	}
+
+	sendWithLifecycle := func(resp rpcResponse, canceled *atomic.Bool, onDone func()) error {
+		if err := getWriteErr(); err != nil {
 			return err
 		}
-		payload := buf.Bytes()
+		payload, err := encodeFrame(resp)
+		if err != nil {
+			return err
+		}
+
+		// Enforce aggregate queued outbound byte cap while remaining responsive to EOF timeout & cancellation.
+		for {
+			queueMu.Lock()
+			if queuedBytes == 0 || queuedBytes+len(payload) <= maxWriterQueueBytes {
+				queuedBytes += len(payload)
+				queueMu.Unlock()
+				break
+			}
+			queueMu.Unlock()
+			select {
+			case <-queueWake:
+			case <-writerDone:
+				if err := getWriteErr(); err != nil {
+					return err
+				}
+				return io.ErrClosedPipe
+			case <-eofDrainExpired:
+				err := errors.New("stdout write backpressure timed out during EOF shutdown")
+				setWriteErr(err)
+				sessionCancel()
+				return err
+			case <-sessionCtx.Done():
+				if werr := getWriteErr(); werr != nil {
+					return werr
+				}
+				return sessionCtx.Err()
+			}
+		}
+
+		frame := outboundFrame{
+			payload:  payload,
+			canceled: canceled,
+			onDone:   onDone,
+		}
 		select {
-		case outCh <- payload:
+		case outCh <- frame:
 			return nil
 		case <-writerDone:
+			queueMu.Lock()
+			queuedBytes -= len(payload)
+			if queuedBytes < 0 {
+				queuedBytes = 0
+			}
+			queueMu.Unlock()
+			notifyQueueWake()
 			if err := getWriteErr(); err != nil {
 				return err
 			}
 			return io.ErrClosedPipe
+		case <-eofDrainExpired:
+			queueMu.Lock()
+			queuedBytes -= len(payload)
+			if queuedBytes < 0 {
+				queuedBytes = 0
+			}
+			queueMu.Unlock()
+			notifyQueueWake()
+			err := errors.New("stdout write backpressure timed out during EOF shutdown")
+			setWriteErr(err)
+			sessionCancel()
+			return err
 		case <-sessionCtx.Done():
+			queueMu.Lock()
+			queuedBytes -= len(payload)
+			if queuedBytes < 0 {
+				queuedBytes = 0
+			}
+			queueMu.Unlock()
+			notifyQueueWake()
 			return getWriteErr()
 		}
 	}
 
+	send := func(resp rpcResponse) error {
+		return sendWithLifecycle(resp, nil, nil)
+	}
+
 	events := make(chan readEvent, 1)
-	go readFrames(sessionCtx, stdin, events)
+	go readFramesBuffered(sessionCtx, stdin, events, stdinEOF)
 
 	var inflightMu sync.Mutex
 	inflight := map[string]inflightEntry{}
@@ -184,7 +322,7 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(deadline time.Time, boundedDrain bool) {
+	waitWorkers := func(deadline time.Time, boundedDrain bool) bool {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
@@ -193,24 +331,27 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 		if !boundedDrain {
 			sessionCancel()
 			<-done
-			return
+			return false
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			sessionCancel()
 			<-done
-			return
+			return true
 		}
 		timer := time.NewTimer(remaining)
 		defer timer.Stop()
 		select {
 		case <-done:
+			return false
 		case <-ctx.Done():
 			sessionCancel()
 			<-done
+			return false
 		case <-timer.C:
 			sessionCancel()
 			<-done
+			return true
 		}
 	}
 
@@ -220,36 +361,32 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 		if boundedDrain {
 			deadline = time.Now().Add(drain)
 		}
-		waitWorkers(deadline, boundedDrain)
+		workersTimedOut := waitWorkers(deadline, boundedDrain)
 		close(outCh)
 
 		if boundedDrain && ctx.Err() == nil {
-			remaining := time.Until(deadline)
-			if remaining > 0 {
-				timer := time.NewTimer(remaining)
-				defer timer.Stop()
-				select {
-				case <-writerDone:
-					return getWriteErr()
-				case <-ctx.Done():
-				case <-timer.C:
-					sessionCancel()
-					if werr := getWriteErr(); werr != nil {
-						return werr
-					}
-					return errors.New("stdout flush timed out during EOF shutdown")
+			flushWait := time.Until(deadline)
+			if flushWait < opts.writeShutdownTimeout {
+				flushWait = opts.writeShutdownTimeout
+			}
+			timer := time.NewTimer(flushWait)
+			defer timer.Stop()
+			select {
+			case <-writerDone:
+				if werr := getWriteErr(); werr != nil {
+					return werr
 				}
-			} else {
-				select {
-				case <-writerDone:
-					return getWriteErr()
-				default:
-					sessionCancel()
-					if werr := getWriteErr(); werr != nil {
-						return werr
-					}
-					return errors.New("stdout flush timed out during EOF shutdown")
+				if workersTimedOut {
+					return errors.New("in-flight tool workers timed out during EOF shutdown")
 				}
+				return nil
+			case <-ctx.Done():
+			case <-timer.C:
+				sessionCancel()
+				if werr := getWriteErr(); werr != nil {
+					return werr
+				}
+				return errors.New("stdout flush timed out during EOF shutdown")
 			}
 		}
 
@@ -325,10 +462,39 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 			}
 			continue
 		}
+		// L05: Apply unpaired UTF-16 surrogate check uniformly to the entire incoming JSON frame.
+		if cnmc.HasUnpairedSurrogateEscape(trimmed) {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: unpaired UTF-16 surrogate escape"}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
 
 		raw, err := parseObjectNoDuplicateKeys(trimmed)
 		if err != nil {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+		// L05: Reject mixed request+response envelopes carrying reserved "result" or "error" fields.
+		if _, hasResult := raw["result"]; hasResult {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: `invalid request: reserved response field "result" is not allowed`}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+		if _, hasErr := raw["error"]; hasErr {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: `invalid request: reserved response field "error" is not allowed`}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -564,13 +730,22 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				var releaseOnce sync.Once
+				releaseID := func() {
+					releaseOnce.Do(func() {
+						cancel()
+						inflightMu.Lock()
+						if cur, exists := inflight[idKey]; exists && cur.token == tok {
+							delete(inflight, idKey)
+						}
+						inflightMu.Unlock()
+					})
+				}
+				handedOff := false
 				defer func() {
-					cancel()
-					inflightMu.Lock()
-					if cur, exists := inflight[idKey]; exists && cur.token == tok {
-						delete(inflight, idKey)
+					if !handedOff {
+						releaseID()
 					}
-					inflightMu.Unlock()
 				}()
 
 				select {
@@ -578,12 +753,14 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
 					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						_ = send(toolJSONResponse(idCopy, map[string]any{
+						if err := sendWithLifecycle(toolJSONResponse(idCopy, map[string]any{
 							"error": map[string]any{
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true))
+						}, true), clientCanceled, releaseID); err == nil {
+							handedOff = true
+						}
 					}
 					return
 				}
@@ -593,18 +770,22 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					_ = send(toolJSONResponse(idCopy, map[string]any{
+					if err := sendWithLifecycle(toolJSONResponse(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true))
+					}, true), clientCanceled, releaseID); err == nil {
+						handedOff = true
+					}
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				_ = send(resp)
+				if err := sendWithLifecycle(resp, clientCanceled, releaseID); err == nil {
+					handedOff = true
+				}
 			}()
 
 		default:
@@ -618,8 +799,99 @@ func serveStdio(ctx context.Context, client *cnmc.Client, version string, stdin 
 	}
 }
 
-func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent) {
+// readFramesBuffered decouples stdin reading from dispatcher backpressure using a strictly
+// bounded read-ahead queue (<= maxReadAheadEvents and <= maxReadAheadBytes) so stdin EOF is
+// observed promptly even when stdout backpressure temporarily stalls frame dispatch (M12).
+func readFramesBuffered(ctx context.Context, r io.Reader, out chan<- readEvent, stdinEOF chan<- struct{}) {
 	defer close(out)
+	rawCh := make(chan readEvent, maxReadAheadEvents)
+	var (
+		mu         sync.Mutex
+		bufBytes   int
+		queue      []readEvent
+		readerDone bool
+		notify     = make(chan struct{}, 1)
+		spaceAvail = make(chan struct{}, 1)
+	)
+	ping := func(ch chan struct{}) {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+
+	go func() {
+		readFrames(ctx, r, rawCh, stdinEOF)
+	}()
+
+	go func() {
+		for ev := range rawCh {
+			evSize := len(ev.line)
+			for {
+				mu.Lock()
+				if len(queue) == 0 || (len(queue) < maxReadAheadEvents && bufBytes+evSize <= maxReadAheadBytes) {
+					queue = append(queue, ev)
+					bufBytes += evSize
+					mu.Unlock()
+					ping(notify)
+					break
+				}
+				mu.Unlock()
+				select {
+				case <-spaceAvail:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		mu.Lock()
+		readerDone = true
+		mu.Unlock()
+		ping(notify)
+	}()
+
+	for {
+		mu.Lock()
+		if len(queue) > 0 {
+			ev := queue[0]
+			queue[0] = readEvent{}
+			queue = queue[1:]
+			bufBytes -= len(ev.line)
+			if bufBytes < 0 {
+				bufBytes = 0
+			}
+			mu.Unlock()
+			ping(spaceAvail)
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+				return
+			}
+			continue
+		}
+		if readerDone {
+			mu.Unlock()
+			return
+		}
+		mu.Unlock()
+		select {
+		case <-notify:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent, stdinEOF chan<- struct{}) {
+	defer close(out)
+	var eofOnce sync.Once
+	signalEOF := func() {
+		eofOnce.Do(func() {
+			if stdinEOF != nil {
+				close(stdinEOF)
+			}
+		})
+	}
 	br := bufio.NewReaderSize(r, 64*1024)
 	var buf bytes.Buffer
 
@@ -649,6 +921,7 @@ func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent) {
 					}
 				}
 				if errors.Is(err, io.EOF) {
+					signalEOF()
 					if tooLarge {
 						select {
 						case out <- readEvent{tooLarge: true}:
@@ -722,7 +995,7 @@ func isJSONWhitespace(c byte) bool {
 
 func canonicalRequestID(raw json.RawMessage) (string, bool) {
 	trimmed := trimJSONWhitespace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || len(trimmed) > maxRequestIDBytes || bytes.Equal(trimmed, []byte("null")) {
 		return "", false
 	}
 	if trimmed[0] == '"' {
@@ -860,7 +1133,7 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
 			case '{':
-				if len(stack) > maxDepth {
+				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
 				sawRoot = true
@@ -870,7 +1143,7 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 					seenKeys:  make(map[string]struct{}),
 				})
 			case '[':
-				if len(stack) > maxDepth {
+				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
 				sawRoot = true
@@ -1121,7 +1394,7 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "energia_compare_electricity",
-			Description: "Compare Spanish electricity tariffs (2.0TD + regulated PVPC) using CNMC's official public web comparator for a postal code, contracted power (kW), and annual consumption (kWh). Attribution: CNMC (CC BY-SA 4.0).",
+			Description: "Compare Spanish electricity tariffs (2.0TD + regulated PVPC) using CNMC's official public web comparator for a postal code, contracted power (kW), and annual consumption (kWh). Separates historical trailing-12m PVPC references from forward ranked offers. Source: CNMC public web comparator.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1132,7 +1405,7 @@ func listTools() []toolDefinition {
 					"power_kw":           map[string]any{"type": "number", "minimum": cnmc.MinPowerKW, "maximum": cnmc.MaxPower20TDKW, "description": "Contracted power in kW for P1 and P2 (default 3.5; range 0.1..15.0)."},
 					"power_p1_kw":        map[string]any{"type": "number", "minimum": cnmc.MinPowerKW, "maximum": cnmc.MaxPower20TDKW, "description": "Optional peak contracted power override in kW (0.1..15.0)."},
 					"power_p2_kw":        map[string]any{"type": "number", "minimum": cnmc.MinPowerKW, "maximum": cnmc.MaxPower20TDKW, "description": "Optional valley contracted power override in kW (0.1..15.0)."},
-					"consumption_kwh":    map[string]any{"type": "integer", "minimum": cnmc.MinConsumptionKWh, "maximum": cnmc.MaxElectricityConsumptionKWh, "description": "Annual electricity consumption in kWh (default 2600; split 29%/26%/45% across P1/P2/P3 unless explicit periods are passed)."},
+					"consumption_kwh":    map[string]any{"type": "integer", "minimum": cnmc.MinConsumptionKWh, "maximum": cnmc.MaxElectricityConsumptionKWh, "description": "Annual electricity consumption in kWh (default 2600; split using CNMC's observed 2.0TD default ratios P2=floor(24.6%), P3=floor(46.8%), P1=remainder unless explicit periods are passed)."},
 					"consumption_p1_kwh": map[string]any{"type": "integer", "minimum": 0, "maximum": cnmc.MaxElectricityConsumptionKWh, "description": "Optional peak period (P1) consumption in kWh (requires p1, p2, and p3 together)."},
 					"consumption_p2_kwh": map[string]any{"type": "integer", "minimum": 0, "maximum": cnmc.MaxElectricityConsumptionKWh, "description": "Optional flat period (P2) consumption in kWh (requires p1, p2, and p3 together)."},
 					"consumption_p3_kwh": map[string]any{"type": "integer", "minimum": 0, "maximum": cnmc.MaxElectricityConsumptionKWh, "description": "Optional valley period (P3) consumption in kWh (requires p1, p2, and p3 together)."},
@@ -1148,15 +1421,15 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "energia_compare_gas",
-			Description: "Compare Spanish natural gas tariffs (including regulated TUR) using CNMC's official public web comparator for a postal code and annual kWh consumption. Auto-selects RL.1/RL.2/RL.3 when tariff is omitted. Attribution: CNMC (CC BY-SA 4.0).",
+			Description: "Compare Spanish natural gas tariffs (including regulated TUR) within the supported RL.1-RL.3 scope (1..50000 kWh/year) using CNMC's official public web comparator. Auto-selects RL.1 (<=5000), RL.2 (5001-15000), or RL.3 (15001-50000); explicit tariff must match consumption. Source: CNMC public web comparator.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"postal_code"},
 				"properties": map[string]any{
 					"postal_code":        map[string]any{"type": "string", "pattern": `^(0[1-9]|[1-4][0-9]|5[0-2])(00[1-9]|0[1-9][0-9]|[1-9][0-9]{2})$`, "description": "5-digit Spanish postal code (01001-52999, e.g. '28001')."},
-					"consumption_kwh":    map[string]any{"type": "integer", "minimum": cnmc.MinConsumptionKWh, "maximum": cnmc.MaxGasConsumptionKWh, "description": "Annual gas consumption in kWh (default 6000)."},
-					"tariff":             map[string]any{"type": "string", "enum": cnmc.ValidGasTariffs, "description": "Optional gas access tariff: RL.1, RL.2, or RL.3 (auto-selected from consumption if omitted)."},
+					"consumption_kwh":    map[string]any{"type": "integer", "minimum": cnmc.MinConsumptionKWh, "maximum": cnmc.MaxGasConsumptionKWh, "description": "Annual gas consumption in kWh (default 6000; supported RL.1-RL.3 range 1..50000)."},
+					"tariff":             map[string]any{"type": "string", "enum": cnmc.ValidGasTariffs, "description": "Optional gas access tariff: RL.1 (<=5000), RL.2 (5001-15000), or RL.3 (15001-50000); must match consumption."},
 					"home":               map[string]any{"type": "boolean", "description": "Residential dwelling (vivienda=true, default true)."},
 					"include_services":   map[string]any{"type": "boolean", "description": "Include offers requiring additional services (default false)."},
 					"include_permanence": map[string]any{"type": "boolean", "description": "Include offers with permanence commitment/penalty (default false)."},
@@ -1286,13 +1559,24 @@ func decodeIntegral(raw json.RawMessage, name string, minVal, maxVal int) (int, 
 	return int(n), nil
 }
 
-func decodeDecimal(raw json.RawMessage, name string) (float64, error) {
+func decodePowerKW(raw json.RawMessage, name string) (float64, error) {
 	trimmed := trimJSONWhitespace(raw)
-	_, v, err := cnmc.ParseBoundedJSONDecimal(trimmed)
+	rat, v, err := cnmc.ParseBoundedJSONDecimal(trimmed)
 	if err != nil {
 		return 0, fmt.Errorf("argument %q must be a finite number", name)
 	}
+	if err := cnmc.ValidatePowerRat(rat, v, name); err != nil {
+		return 0, err
+	}
 	return v, nil
+}
+
+func validateStrictMCPPostalCode(cp string) error {
+	if len(cp) != 5 || cp != strings.TrimSpace(cp) {
+		return fmt.Errorf("postal_code must be an exact 5-digit Spanish postal code without surrounding whitespace")
+	}
+	_, err := cnmc.ValidatePostalCode(cp)
+	return err
 }
 
 func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
@@ -1300,15 +1584,19 @@ func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
 }
 
 func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse {
-	b, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(payload); err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to encode tool response"}}
 	}
+	text := strings.TrimSuffix(buf.String(), "\n")
 	return rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: toolCallResult{
-			Content: []toolContent{{Type: "text", Text: string(b)}},
+			Content: []toolContent{{Type: "text", Text: text}},
 			IsError: isError,
 		},
 	}
@@ -1430,6 +1718,9 @@ func callCompareElectricity(ctx context.Context, client *cnmc.Client, id json.Ra
 	if err != nil {
 		return invalidParamsError(id, err.Error())
 	}
+	if err := validateStrictMCPPostalCode(cp); err != nil {
+		return invalidParamsError(id, err.Error())
+	}
 	opts := cnmc.ElectricityOptions{
 		PostalCode: cp,
 		Tariff:     "2.0TD",
@@ -1447,7 +1738,7 @@ func callCompareElectricity(ctx context.Context, client *cnmc.Client, id json.Ra
 		opts.Tariff = v
 	}
 	if r, ok := fields["power_kw"]; ok {
-		v, err := decodeDecimal(r, "power_kw")
+		v, err := decodePowerKW(r, "power_kw")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1455,14 +1746,14 @@ func callCompareElectricity(ctx context.Context, client *cnmc.Client, id json.Ra
 		opts.PowerSet = true
 	}
 	if r, ok := fields["power_p1_kw"]; ok {
-		v, err := decodeDecimal(r, "power_p1_kw")
+		v, err := decodePowerKW(r, "power_p1_kw")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
 		opts.PowerP1KW = &v
 	}
 	if r, ok := fields["power_p2_kw"]; ok {
-		v, err := decodeDecimal(r, "power_p2_kw")
+		v, err := decodePowerKW(r, "power_p2_kw")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1565,6 +1856,9 @@ func callCompareGas(ctx context.Context, client *cnmc.Client, id json.RawMessage
 	}
 	cp, err := decodeString(rawCP, "postal_code")
 	if err != nil {
+		return invalidParamsError(id, err.Error())
+	}
+	if err := validateStrictMCPPostalCode(cp); err != nil {
 		return invalidParamsError(id, err.Error())
 	}
 	opts := cnmc.GasOptions{

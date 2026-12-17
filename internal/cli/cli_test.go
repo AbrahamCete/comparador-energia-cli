@@ -24,7 +24,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/publico/ofertas/electricidad":
-			_, _ = w.Write([]byte(`{"avisos":null,"resultadoComparador":[{"id":1,"comercializadora":"Clean\u001b[31mEnergy","oferta":"Plan \u202eSeguro","tipoElectricidad":"TE","importePrimerAnio":550.25,"importeSegundoAnio":560.0,"verde":true,"penalizacion":false}]}`))
+			_, _ = w.Write([]byte(`{"avisos":null,"resultadoComparador":[{"id":1,"comercializadora":"Clean\u001b[31m\u009bEnergy","oferta":"Plan \u061c\u202e\u2066Seguro","tipoElectricidad":"TE","importePrimerAnio":550.25,"importeSegundoAnio":560.0,"verde":true,"penalizacion":false}]}`))
 		case "/publico/ofertas/gas":
 			_, _ = w.Write([]byte(`{"avisos":null,"resultadoComparador":[{"id":2,"comercializadora":"CUR","oferta":"TUR de gas","tipoGas":"CTUR","importePrimerAnio":501.73,"importeSegundoAnio":501.73,"penalizacion":false}]}`))
 		case "/APIPublica/ofertas":
@@ -53,7 +53,7 @@ func TestCLICommandsAndExitCodes(t *testing.T) {
 		wantStdoutSub string
 		wantStderrSub string
 		expectJSONOut bool
-		forbidStdout  string
+		forbidStdout  []string
 	}{
 		{name: "no args shows usage", args: nil, wantExit: ExitOK, wantStdoutSub: "comparador-energia"},
 		{name: "help electricity", args: []string{"help", "electricity"}, wantExit: ExitOK, wantStdoutSub: "--postal-code"},
@@ -61,7 +61,7 @@ func TestCLICommandsAndExitCodes(t *testing.T) {
 		{name: "version json", args: []string{"version"}, wantExit: ExitOK, wantStdoutSub: "1.2.3", expectJSONOut: true},
 		{name: "version human", args: []string{"version", "--human"}, wantExit: ExitOK, wantStdoutSub: "comparador-energia-cli 1.2.3"},
 		{name: "electricity json", args: []string{"electricity", "--postal-code", "28001"}, wantExit: ExitOK, wantStdoutSub: `"first_year_eur": 550.25`, expectJSONOut: true},
-		{name: "electricity human sanitizes ANSI and BiDi", args: []string{"electricity", "--postal-code", "28001", "--human"}, wantExit: ExitOK, wantStdoutSub: "CleanEnergy", forbidStdout: "\x1b["},
+		{name: "electricity human sanitizes ANSI C1 and BiDi", args: []string{"electricity", "--postal-code", "28001", "--human"}, wantExit: ExitOK, wantStdoutSub: "CleanEnergy", forbidStdout: []string{"\x1b[", "\u009b", "\u061c", "\u202e", "\u2066"}},
 		{name: "electricity missing postal code exit 2", args: []string{"electricity"}, wantExit: ExitUsage, wantStderrSub: "--postal-code is required"},
 		{name: "electricity invalid postal code exit 2", args: []string{"electricity", "--postal-code", "99999"}, wantExit: ExitUsage, wantStderrSub: "invalid postal code"},
 		{name: "electricity leading zero limit rejected", args: []string{"electricity", "--postal-code", "28001", "--limit", "010"}, wantExit: ExitUsage, wantStderrSub: "leading zeros"},
@@ -100,8 +100,10 @@ func TestCLICommandsAndExitCodes(t *testing.T) {
 			if tt.wantStderrSub != "" && !strings.Contains(errBuf.String(), tt.wantStderrSub) {
 				t.Fatalf("stderr %q does not contain %q", errBuf.String(), tt.wantStderrSub)
 			}
-			if tt.forbidStdout != "" && strings.Contains(out.String(), tt.forbidStdout) {
-				t.Fatalf("stdout contained forbidden sequence %q: %q", tt.forbidStdout, out.String())
+			for _, forbidden := range tt.forbidStdout {
+				if strings.Contains(out.String(), forbidden) {
+					t.Fatalf("stdout contained forbidden sequence %q: %q", forbidden, out.String())
+				}
 			}
 			if tt.expectJSONOut && !json.Valid(out.Bytes()) {
 				t.Fatalf("expected valid JSON stdout, got %q", out.String())

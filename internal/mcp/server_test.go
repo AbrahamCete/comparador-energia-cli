@@ -150,9 +150,40 @@ func TestMCPHardeningGuards(t *testing.T) {
 	if len(resps) != len(frames) {
 		t.Fatalf("got %d responses, want %d", len(resps), len(frames))
 	}
-	for i := 1; i < len(resps); i++ {
-		if resps[i]["error"] == nil {
-			t.Fatalf("frame %d expected RPC error, got %+v", i, resps[i])
+	// L10: Assert exact RPC error code and response ID for every hardening frame
+	// (accounting for concurrent scheduling between async tools/call and synchronous parse errors).
+	var nullBadReqCount int
+	byID := map[float64]map[string]any{}
+	for _, r := range resps[1:] {
+		errObj, ok := r["error"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected RPC error, got %+v", r)
+		}
+		if r["id"] == nil {
+			if errObj["code"].(float64) != -32600 {
+				t.Fatalf("null-id error code = %v, want -32600 (msg=%v)", errObj["code"], errObj["message"])
+			}
+			nullBadReqCount++
+			continue
+		}
+		idNum, ok := r["id"].(float64)
+		if !ok {
+			t.Fatalf("unexpected non-numeric response id %#v", r["id"])
+		}
+		byID[idNum] = errObj
+	}
+	// Expect 2 null-id -32600 rejections (duplicate top-level key, unpaired UTF-16 surrogate in frame).
+	if nullBadReqCount != 2 {
+		t.Fatalf("expected 2 null-id -32600 responses, got %d (resps=%+v)", nullBadReqCount, resps)
+	}
+	// Expect exact -32602 responses for IDs 3, 4, and 6.
+	for _, id := range []float64{3, 4, 6} {
+		errObj, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing expected error response for id=%v (resps=%+v)", id, resps)
+		}
+		if errObj["code"].(float64) != -32602 {
+			t.Fatalf("id=%v error code = %v, want -32602 (msg=%v)", id, errObj["code"], errObj["message"])
 		}
 	}
 }

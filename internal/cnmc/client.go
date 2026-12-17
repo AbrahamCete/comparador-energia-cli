@@ -2,10 +2,13 @@ package cnmc
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -359,9 +362,10 @@ func (c *Client) CompareElectricity(ctx context.Context, opts ElectricityOptions
 	}
 	q.Set("tarifa", strconv.Itoa(echo.TariffCode))
 
+	pMaxStr := strconv.FormatFloat(echo.PowerMaxKW, 'f', -1, 64)
 	p1Str := strconv.FormatFloat(echo.PowerP1KW, 'f', -1, 64)
 	p2Str := strconv.FormatFloat(echo.PowerP2KW, 'f', -1, 64)
-	q.Set("potencia", p1Str)
+	q.Set("potencia", pMaxStr)
 	q.Set("potenciaPrimeraFranja", p1Str)
 	q.Set("potenciaSegundaFranja", p2Str)
 	q.Set("potenciaTerceraFranja", p2Str)
@@ -381,47 +385,137 @@ func (c *Client) CompareElectricity(ctx context.Context, opts ElectricityOptions
 	if err != nil {
 		return nil, err
 	}
-	offers, upstreamWarnings, warnings, err := decodeComparatorEnvelope(body, "electricity")
+	decoded, err := decodeComparatorEnvelope(ctx, body, "electricity")
 	if err != nil {
 		return nil, err
 	}
 
-	upstreamTotal := len(offers)
+	warnings := append([]string(nil), decoded.Warnings...)
+	if eff := decoded.EffectiveConsumption; eff != nil {
+		if consumptionDiffers(eff, echo.ConsumptionP1KWh, echo.ConsumptionP2KWh, echo.ConsumptionP3KWh) {
+			warnings = append(warnings, fmt.Sprintf(
+				"upstream returned effective consumption (P1=%s, P2=%s, P3=%s kWh) differing from requested (P1=%d, P2=%d, P3=%d kWh)",
+				formatOptFloat(eff.P1KWh), formatOptFloat(eff.P2KWh), formatOptFloat(eff.P3KWh),
+				echo.ConsumptionP1KWh, echo.ConsumptionP2KWh, echo.ConsumptionP3KWh,
+			))
+		}
+	}
+
 	var filtered []ComparatorOffer
-	hasPVPC := false
-	for _, o := range offers {
+	var historicalRefs []ComparatorOffer
+	contradictServices := 0
+	contradictPermanence := 0
+	for _, o := range decoded.Offers {
+		if !echo.IncludeServices && o.AdditionalServices != nil && *o.AdditionalServices {
+			contradictServices++
+		}
+		if !echo.IncludePermanence && o.HasPenalty != nil && *o.HasPenalty {
+			contradictPermanence++
+		}
 		if opts.GreenOnly && (o.GreenEnergy == nil || !*o.GreenEnergy) {
 			continue
 		}
-		if strings.EqualFold(o.ElectricityType, "PVPC") {
-			hasPVPC = true
+		if isHistoricalElectricityReference(o) {
+			o.PriceBasis = PriceBasisHistoricalTrailing12M
+			historicalRefs = append(historicalRefs, o)
+			continue
+		}
+		if isProspectiveRegulatedElectricity(o) {
+			o.PriceBasis = PriceBasisProspectiveRegulated
+		} else {
+			o.PriceBasis = PriceBasisProspectiveCommercial
 		}
 		filtered = append(filtered, o)
 	}
+	if contradictServices > 0 {
+		warnings = append(warnings, fmt.Sprintf("upstream returned %d offer(s) requiring additional services despite include_services=false", contradictServices))
+	}
+	if contradictPermanence > 0 {
+		warnings = append(warnings, fmt.Sprintf("upstream returned %d offer(s) with permanence/penalty despite include_permanence=false", contradictPermanence))
+	}
+
 	sortComparatorOffers(filtered)
+	sortComparatorOffers(historicalRefs)
 	page := paginateSlice(filtered, opts.Offset, opts.Limit)
 
 	var notes []string
 	if echo.ConsumptionSplitMode == elecSplitModeEstimated {
-		notes = append(notes, fmt.Sprintf("Consumption split across 2.0TD periods (P1=%d, P2=%d, P3=%d kWh) used default residential 29%%/26%%/45%% ratios.", echo.ConsumptionP1KWh, echo.ConsumptionP2KWh, echo.ConsumptionP3KWh))
+		notes = append(notes, fmt.Sprintf("Consumption split across 2.0TD periods (P1=%d, P2=%d, P3=%d kWh) used CNMC's observed 2.0TD default ratios (P2=floor(24.6%%), P3=floor(46.8%%), P1=remainder).", echo.ConsumptionP1KWh, echo.ConsumptionP2KWh, echo.ConsumptionP3KWh))
 	}
-	if hasPVPC {
+	hasHistoricalZeroYear2 := false
+	hasSurfacedRegulated := false
+	for _, h := range historicalRefs {
+		hasSurfacedRegulated = true
+		if h.SecondYearEUR != nil && *h.SecondYearEUR == 0 {
+			hasHistoricalZeroYear2 = true
+		}
+	}
+	for _, o := range page {
+		if o.PriceBasis == PriceBasisProspectiveRegulated {
+			hasSurfacedRegulated = true
+			break
+		}
+	}
+	if hasHistoricalZeroYear2 {
 		notes = append(notes, PVPCSecondYearNote)
+	}
+	if hasSurfacedRegulated {
+		notes = append(notes, PVPCRegulatedEligibilityNote)
 	}
 
 	return &ElectricityComparisonResult{
-		Query:            echo,
-		UpstreamTotal:    upstreamTotal,
-		TotalMatching:    len(filtered),
-		Offset:           opts.Offset,
-		Limit:            opts.Limit,
-		Count:            len(page),
-		Offers:           page,
-		UpstreamWarnings: upstreamWarnings,
-		Warnings:         warnings,
-		Notes:            notes,
-		Source:           makeSource("Electricity Tariff Comparison", "/api"+pathCompareElec, EndpointTypePublicWeb),
+		Query:                echo,
+		EffectiveConsumption: decoded.EffectiveConsumption,
+		UpstreamTotal:        decoded.RawTotal,
+		DiscardedRows:        decoded.Discarded,
+		TotalMatching:        len(filtered),
+		Offset:               opts.Offset,
+		Limit:                opts.Limit,
+		Count:                len(page),
+		Offers:               page,
+		HistoricalReferences: historicalRefs,
+		UpstreamWarnings:     decoded.UpstreamWarnings,
+		Warnings:             warnings,
+		Notes:                notes,
+		Source:               makeSource("Electricity Tariff Comparison", "/api"+pathCompareElec, EndpointTypePublicWeb, isLoopbackBaseURL(c.baseURL)),
 	}, nil
+}
+
+func isHistoricalElectricityReference(o ComparatorOffer) bool {
+	if strings.EqualFold(o.ElectricityType, "PVPC") {
+		return true
+	}
+	return o.ID != nil && *o.ID == 180
+}
+
+func isProspectiveRegulatedElectricity(o ComparatorOffer) bool {
+	if strings.EqualFold(o.ElectricityType, "COR") {
+		return true
+	}
+	return o.ID != nil && *o.ID == 100
+}
+
+func consumptionDiffers(eff *EffectiveConsumptionEcho, reqP1, reqP2, reqP3 int) bool {
+	if eff == nil {
+		return false
+	}
+	if eff.P1KWh != nil && math.Abs(*eff.P1KWh-float64(reqP1)) > 0.5 {
+		return true
+	}
+	if eff.P2KWh != nil && math.Abs(*eff.P2KWh-float64(reqP2)) > 0.5 {
+		return true
+	}
+	if eff.P3KWh != nil && math.Abs(*eff.P3KWh-float64(reqP3)) > 0.5 {
+		return true
+	}
+	return false
+}
+
+func formatOptFloat(v *float64) string {
+	if v == nil {
+		return "N/D"
+	}
+	return strconv.FormatFloat(*v, 'f', -1, 64)
 }
 
 // CompareGas compares natural gas tariffs (including regulated TUR) for a Spanish postal code and consumption.
@@ -454,12 +548,36 @@ func (c *Client) CompareGas(ctx context.Context, opts GasOptions) (*GasCompariso
 	if err != nil {
 		return nil, err
 	}
-	offers, upstreamWarnings, warnings, err := decodeComparatorEnvelope(body, "gas")
+	decoded, err := decodeComparatorEnvelope(ctx, body, "gas")
 	if err != nil {
 		return nil, err
 	}
 
-	upstreamTotal := len(offers)
+	warnings := append([]string(nil), decoded.Warnings...)
+	offers := make([]ComparatorOffer, 0, len(decoded.Offers))
+	contradictServices := 0
+	contradictPermanence := 0
+	for _, o := range decoded.Offers {
+		if !echo.IncludeServices && o.AdditionalServices != nil && *o.AdditionalServices {
+			contradictServices++
+		}
+		if !echo.IncludePermanence && o.HasPenalty != nil && *o.HasPenalty {
+			contradictPermanence++
+		}
+		if strings.EqualFold(o.GasType, "CTUR") {
+			o.PriceBasis = PriceBasisProspectiveRegulated
+		} else {
+			o.PriceBasis = PriceBasisProspectiveCommercial
+		}
+		offers = append(offers, o)
+	}
+	if contradictServices > 0 {
+		warnings = append(warnings, fmt.Sprintf("upstream returned %d offer(s) requiring additional services despite include_services=false", contradictServices))
+	}
+	if contradictPermanence > 0 {
+		warnings = append(warnings, fmt.Sprintf("upstream returned %d offer(s) with permanence/penalty despite include_permanence=false", contradictPermanence))
+	}
+
 	sortComparatorOffers(offers)
 	page := paginateSlice(offers, opts.Offset, opts.Limit)
 
@@ -470,16 +588,17 @@ func (c *Client) CompareGas(ctx context.Context, opts GasOptions) (*GasCompariso
 
 	return &GasComparisonResult{
 		Query:            echo,
-		UpstreamTotal:    upstreamTotal,
+		UpstreamTotal:    decoded.RawTotal,
+		DiscardedRows:    decoded.Discarded,
 		TotalMatching:    len(offers),
 		Offset:           opts.Offset,
 		Limit:            opts.Limit,
 		Count:            len(page),
 		Offers:           page,
-		UpstreamWarnings: upstreamWarnings,
+		UpstreamWarnings: decoded.UpstreamWarnings,
 		Warnings:         warnings,
 		Notes:            notes,
-		Source:           makeSource("Gas Tariff Comparison", "/api"+pathCompareGas, EndpointTypePublicWeb),
+		Source:           makeSource("Gas Tariff Comparison", "/api"+pathCompareGas, EndpointTypePublicWeb, isLoopbackBaseURL(c.baseURL)),
 	}, nil
 }
 
@@ -497,12 +616,11 @@ func (c *Client) ListOffers(ctx context.Context, opts OffersOptions) (*OffersRes
 	if err != nil {
 		return nil, err
 	}
-	offers, sawNullCompany, warnings, err := decodePublicOffers(body)
+	offers, rawTotal, discarded, sawNullCompany, warnings, err := decodePublicOffers(ctx, body)
 	if err != nil {
 		return nil, err
 	}
 
-	upstreamTotal := len(offers)
 	queryFold := foldText(opts.Query)
 	filtered := make([]PublicOffer, 0, len(offers))
 	for _, o := range offers {
@@ -537,7 +655,8 @@ func (c *Client) ListOffers(ctx context.Context, opts OffersOptions) (*OffersRes
 		QueryDate:     cnmcDate,
 		TypeFilter:    normType,
 		Query:         strings.TrimSpace(opts.Query),
-		UpstreamTotal: upstreamTotal,
+		UpstreamTotal: rawTotal,
+		DiscardedRows: discarded,
 		TotalMatching: len(filtered),
 		Offset:        opts.Offset,
 		Limit:         opts.Limit,
@@ -545,25 +664,27 @@ func (c *Client) ListOffers(ctx context.Context, opts OffersOptions) (*OffersRes
 		Offers:        page,
 		Warnings:      warnings,
 		Notes:         notes,
-		Source:        makeSource("Public Energy Offers Catalog", "/api"+pathPublicOffers, EndpointTypeOpenAPI),
+		Source:        makeSource("Public Energy Offers Catalog", "/api"+pathPublicOffers, EndpointTypeOpenAPI, isLoopbackBaseURL(c.baseURL)),
 	}, nil
 }
 
+// hasExplicitNoPermanence verifies explicit permanence == false for every applicable supply (M08).
 func hasExplicitNoPermanence(o PublicOffer) bool {
-	hasAny := false
-	if o.ElectricityDetails != nil && o.ElectricityDetails.Permanence != nil {
-		hasAny = true
-		if *o.ElectricityDetails.Permanence {
-			return false
-		}
+	elecFalse := o.ElectricityDetails != nil && o.ElectricityDetails.Permanence != nil && !*o.ElectricityDetails.Permanence
+	elecTrue := o.ElectricityDetails != nil && o.ElectricityDetails.Permanence != nil && *o.ElectricityDetails.Permanence
+	gasFalse := o.GasDetails != nil && o.GasDetails.Permanence != nil && !*o.GasDetails.Permanence
+	gasTrue := o.GasDetails != nil && o.GasDetails.Permanence != nil && *o.GasDetails.Permanence
+
+	switch o.OfferType {
+	case "electricity":
+		return elecFalse && !gasTrue
+	case "gas":
+		return gasFalse && !elecTrue
+	case "combined":
+		return elecFalse && gasFalse
+	default:
+		return false
 	}
-	if o.GasDetails != nil && o.GasDetails.Permanence != nil {
-		hasAny = true
-		if *o.GasDetails.Permanence {
-			return false
-		}
-	}
-	return hasAny
 }
 
 // ListParams retrieves official OpenAPI regulatory parameters for a date (`/api/APIPublica/parametros`).
@@ -580,24 +701,19 @@ func (c *Client) ListParams(ctx context.Context, opts ParamsOptions) (*ParamsRes
 	if err != nil {
 		return nil, err
 	}
-	params, warnings, err := decodeRegulatoryParams(body)
+	params, rawTotal, discarded, warnings, err := decodeRegulatoryParams(ctx, body)
 	if err != nil {
 		return nil, err
 	}
 
-	upstreamTotal := len(params)
 	groupFold := foldText(opts.Group)
-	queryFold := foldText(opts.Query)
 	filtered := make([]RegulatoryParam, 0, len(params))
 	for _, p := range params {
 		if groupFold != "" && !strings.Contains(foldText(p.Group), groupFold) {
 			continue
 		}
-		if queryFold != "" {
-			haystack := foldText(p.Name + " " + p.Group + " " + p.ValueRaw)
-			if !strings.Contains(haystack, queryFold) {
-				continue
-			}
+		if strings.TrimSpace(opts.Query) != "" && !matchesParamQuery(p, opts.Query) {
+			continue
 		}
 		filtered = append(filtered, p)
 	}
@@ -608,14 +724,15 @@ func (c *Client) ListParams(ctx context.Context, opts ParamsOptions) (*ParamsRes
 		QueryDate:     cnmcDate,
 		GroupFilter:   strings.TrimSpace(opts.Group),
 		Query:         strings.TrimSpace(opts.Query),
-		UpstreamTotal: upstreamTotal,
+		UpstreamTotal: rawTotal,
+		DiscardedRows: discarded,
 		TotalMatching: len(filtered),
 		Offset:        opts.Offset,
 		Limit:         opts.Limit,
 		Count:         len(page),
 		Params:        page,
 		Warnings:      warnings,
-		Source:        makeSource("Regulatory Parameters", "/api"+pathPublicParams, EndpointTypeOpenAPI),
+		Source:        makeSource("Regulatory Parameters", "/api"+pathPublicParams, EndpointTypeOpenAPI, isLoopbackBaseURL(c.baseURL)),
 	}, nil
 }
 
@@ -625,13 +742,16 @@ func (c *Client) LatestPVPCDate(ctx context.Context) (*PVPCDateResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dateStr, err := decodePVPCDate(body)
 	if err != nil {
 		return nil, err
 	}
 	return &PVPCDateResult{
 		LatestDate: dateStr,
-		Source:     makeSource("Latest PVPC Price Date", "/api"+pathPVPCLatestDate, EndpointTypePublicWeb),
+		Source:     makeSource("Latest PVPC Price Date", "/api"+pathPVPCLatestDate, EndpointTypePublicWeb, isLoopbackBaseURL(c.baseURL)),
 	}, nil
 }
 
@@ -644,28 +764,36 @@ func (c *Client) ListProvinces(ctx context.Context, query string) (*ProvincesRes
 	if err != nil {
 		return nil, err
 	}
-	provinces, err := decodeProvinces(body)
+	provinces, err := decodeProvinces(ctx, body)
 	if err != nil {
 		return nil, err
 	}
 	total := len(provinces)
-	qFold := foldText(query)
+	trimmedQ := strings.TrimSpace(query)
+	isNumericPrefix := isAllASCIIDigits(trimmedQ)
+	qFold := foldText(trimmedQ)
 	filtered := make([]Province, 0, len(provinces))
 	for _, p := range provinces {
-		if qFold != "" {
-			haystack := foldText(p.Name + " " + p.PostalCode + " " + p.PostalCodePrefix)
-			if !strings.Contains(haystack, qFold) {
-				continue
+		if trimmedQ != "" {
+			if isNumericPrefix {
+				// M09: Match numeric queries strictly as postal prefix, never substring against 000 padding.
+				if !strings.HasPrefix(p.PostalCode, trimmedQ) {
+					continue
+				}
+			} else {
+				if !strings.Contains(foldText(p.Name), qFold) {
+					continue
+				}
 			}
 		}
 		filtered = append(filtered, p)
 	}
 	return &ProvincesResult{
-		Query:     strings.TrimSpace(query),
+		Query:     trimmedQ,
 		Total:     total,
 		Count:     len(filtered),
 		Provinces: filtered,
-		Source:    makeSource("Spanish Provinces", "/api"+pathProvinces, EndpointTypePublicWeb),
+		Source:    makeSource("Spanish Provinces", "/api"+pathProvinces, EndpointTypePublicWeb, isLoopbackBaseURL(c.baseURL)),
 	}, nil
 }
 
@@ -675,14 +803,14 @@ func (c *Client) ListProfiles(ctx context.Context) (*ProfilesResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	profiles, err := decodeProfiles(body)
+	profiles, err := decodeProfiles(ctx, body)
 	if err != nil {
 		return nil, err
 	}
 	return &ProfilesResult{
 		Count:    len(profiles),
 		Profiles: profiles,
-		Source:   makeSource("Consumption Profiles", "/api"+pathProfiles, EndpointTypePublicWeb),
+		Source:   makeSource("Consumption Profiles", "/api"+pathProfiles, EndpointTypePublicWeb, isLoopbackBaseURL(c.baseURL)),
 	}, nil
 }
 
@@ -691,9 +819,15 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, rou
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	trimmed := trimJSONWhitespace(body)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC response for %s was not valid JSON", routeLabel)}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if HasUnpairedSurrogateEscape(trimmed) {
 		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC response for %s contained unpaired UTF-16 surrogate escape", routeLabel)}
@@ -775,6 +909,9 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 		}
 		if isMalformedRedirectError(err) {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream returned malformed redirect target on %s", routeLabel)}}
+		}
+		if isPermanentTLSError(err) {
+			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("TLS verification failed fetching %s", routeLabel)}}
 		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
@@ -871,8 +1008,28 @@ func isMalformedRedirectError(err error) bool {
 	return false
 }
 
+func isPermanentTLSError(err error) bool {
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		certInvalid x509.CertificateInvalidError
+		hostErr     x509.HostnameError
+		sysRootsErr x509.SystemRootsError
+		constrErr   x509.ConstraintViolationError
+		recHdrErr   tls.RecordHeaderError
+		certVerErr  *tls.CertificateVerificationError
+	)
+	return errors.As(err, &unknownAuth) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &constrErr) ||
+		errors.As(err, &recHdrErr) ||
+		errors.As(err, &certVerErr)
+}
+
 // parseRetryAfterHeaders inspects all Retry-After header values per RFC 9110 §10.2.3.
-// Fails closed on multiple/conflicting headers or invalid/oversized values.
+// Absent header (len == 0) is retryable with default delay; present-but-blank, multiple/conflicting,
+// invalid, or oversized (>5s) values fail closed with zero retries (L08).
 func parseRetryAfterHeaders(values []string, now time.Time) (string, time.Duration, bool) {
 	if len(values) == 0 {
 		return "", 0, true
@@ -882,7 +1039,7 @@ func parseRetryAfterHeaders(values []string, now time.Time) (string, time.Durati
 	}
 	val := strings.TrimSpace(values[0])
 	if val == "" {
-		return "", 0, true
+		return "", -1, false
 	}
 	if len(val) > maxRetryAfterHintLen || HasInvalidInputText(val) {
 		return "", -1, false

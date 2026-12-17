@@ -2,54 +2,102 @@ package cnmc
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"math"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	maxUpstreamJSONDepth = 32
-	maxComparatorRows    = 2000
-	maxCatalogOfferRows  = 10000
-	maxParamRows         = 10000
-	maxProvinceRows      = 200
-	maxProfileRows       = 500
+	maxUpstreamJSONDepth   = 32
+	maxComparatorRows      = 2000
+	maxCatalogOfferRows    = 10000
+	maxParamRows           = 10000
+	maxProvinceRows        = 200
+	maxProfileRows         = 500
+	maxNestedArrayElements = 2000
+	maxObjectKeys          = 256
+	maxTotalElements       = 200000
+	maxDecodeErrLen        = 240
 )
 
-// validateUpstreamJSON performs single-pass streaming validation enforcing bounded nesting depth,
-// no duplicate object keys at any depth, and no trailing tokens.
-func validateUpstreamJSON(raw []byte) error {
+type streamLimits struct {
+	maxRootArray     int
+	namedArrayKey    string
+	maxNamedArray    int
+	maxNestedArray   int
+	maxTotalElements int
+}
+
+// validateUpstreamJSONWithLimits performs single-pass streaming validation BEFORE any typed
+// slice/struct allocation: enforces bounded nesting depth, per-object key caps, duplicate-key
+// rejection (without leaking raw key strings), per-array & total element caps, and cancellation.
+func validateUpstreamJSONWithLimits(ctx context.Context, raw []byte, lim streamLimits) error {
+	if lim.maxNestedArray <= 0 {
+		lim.maxNestedArray = maxNestedArrayElements
+	}
+	if lim.maxTotalElements <= 0 {
+		lim.maxTotalElements = maxTotalElements
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
 	type frame struct {
-		kind      byte
-		expectKey bool
-		seenKeys  map[string]struct{}
+		kind        byte
+		expectKey   bool
+		seenKeys    map[string]struct{}
+		pendingKey  string
+		elemCount   int
+		elemLimit   int
+		limitReason string
 	}
 	var stack []frame
 	sawRoot := false
+	totalElems := 0
+	tokensSeen := 0
 
 	for {
+		if ctx != nil && tokensSeen&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		tok, err := dec.Token()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			if !sawRoot || len(stack) != 0 {
-				return fmt.Errorf("truncated JSON payload")
+				return errors.New("truncated JSON payload")
 			}
 			return nil
 		}
 		if err != nil {
-			return err
+			return errors.New("malformed JSON syntax")
 		}
+		if sawRoot && len(stack) == 0 {
+			return errors.New("unexpected trailing JSON tokens")
+		}
+		tokensSeen++
+
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
 			case '{':
 				if len(stack) >= maxUpstreamJSONDepth {
-					return fmt.Errorf("JSON nesting depth exceeded")
+					return errors.New("JSON nesting depth exceeded")
+				}
+				if len(stack) > 0 && stack[len(stack)-1].kind == '[' {
+					arr := &stack[len(stack)-1]
+					arr.elemCount++
+					totalElems++
+					if arr.elemLimit > 0 && arr.elemCount > arr.elemLimit {
+						return errors.New(arr.limitReason)
+					}
+					if totalElems > lim.maxTotalElements {
+						return errors.New("JSON total element safety limit exceeded")
+					}
 				}
 				sawRoot = true
 				stack = append(stack, frame{
@@ -59,67 +107,241 @@ func validateUpstreamJSON(raw []byte) error {
 				})
 			case '[':
 				if len(stack) >= maxUpstreamJSONDepth {
-					return fmt.Errorf("JSON nesting depth exceeded")
+					return errors.New("JSON nesting depth exceeded")
+				}
+				elemLimit := lim.maxNestedArray
+				limitReason := "JSON nested array exceeded element safety limit"
+				if len(stack) == 0 && lim.maxRootArray > 0 {
+					elemLimit = lim.maxRootArray
+					limitReason = fmt.Sprintf("response exceeded %d-row safety limit", lim.maxRootArray)
+				} else if len(stack) == 1 && stack[0].kind == '{' && lim.namedArrayKey != "" && stack[0].pendingKey == lim.namedArrayKey && lim.maxNamedArray > 0 {
+					elemLimit = lim.maxNamedArray
+					limitReason = fmt.Sprintf("response exceeded %d-row safety limit", lim.maxNamedArray)
+				} else if len(stack) > 0 && stack[len(stack)-1].kind == '[' {
+					arr := &stack[len(stack)-1]
+					arr.elemCount++
+					totalElems++
+					if arr.elemLimit > 0 && arr.elemCount > arr.elemLimit {
+						return errors.New(arr.limitReason)
+					}
+					if totalElems > lim.maxTotalElements {
+						return errors.New("JSON total element safety limit exceeded")
+					}
 				}
 				sawRoot = true
-				stack = append(stack, frame{kind: '['})
+				stack = append(stack, frame{
+					kind:        '[',
+					elemLimit:   elemLimit,
+					limitReason: limitReason,
+				})
 			case '}':
 				if len(stack) == 0 || stack[len(stack)-1].kind != '{' {
-					return fmt.Errorf("mismatched closing brace")
+					return errors.New("mismatched closing brace")
 				}
 				stack = stack[:len(stack)-1]
 				if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
 					stack[len(stack)-1].expectKey = true
+					stack[len(stack)-1].pendingKey = ""
 				}
 			case ']':
 				if len(stack) == 0 || stack[len(stack)-1].kind != '[' {
-					return fmt.Errorf("mismatched closing bracket")
+					return errors.New("mismatched closing bracket")
 				}
 				stack = stack[:len(stack)-1]
 				if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
 					stack[len(stack)-1].expectKey = true
+					stack[len(stack)-1].pendingKey = ""
 				}
 			default:
-				return fmt.Errorf("unexpected JSON delimiter %q", delim)
+				return errors.New("unexpected JSON delimiter")
 			}
 			continue
 		}
+
 		sawRoot = true
-		if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+		if len(stack) > 0 {
 			top := &stack[len(stack)-1]
-			if top.expectKey {
-				key, ok := tok.(string)
-				if !ok {
-					return fmt.Errorf("expected string key")
+			if top.kind == '{' {
+				if top.expectKey {
+					key, ok := tok.(string)
+					if !ok {
+						return errors.New("expected string object key")
+					}
+					if _, dup := top.seenKeys[key]; dup {
+						return fmt.Errorf("duplicate object key at depth %d", len(stack))
+					}
+					if len(top.seenKeys) >= maxObjectKeys {
+						return errors.New("JSON object exceeded key safety limit")
+					}
+					top.seenKeys[key] = struct{}{}
+					top.pendingKey = key
+					top.expectKey = false
+				} else {
+					top.expectKey = true
+					top.pendingKey = ""
 				}
-				if _, dup := top.seenKeys[key]; dup {
-					return fmt.Errorf("duplicate key %q", key)
+			} else if top.kind == '[' {
+				top.elemCount++
+				totalElems++
+				if top.elemLimit > 0 && top.elemCount > top.elemLimit {
+					return errors.New(top.limitReason)
 				}
-				top.seenKeys[key] = struct{}{}
-				top.expectKey = false
-			} else {
-				top.expectKey = true
+				if totalElems > lim.maxTotalElements {
+					return errors.New("JSON total element safety limit exceeded")
+				}
 			}
 		}
 	}
 }
 
-func decodeStrictJSON(body []byte, dst any) error {
-	if err := validateUpstreamJSON(body); err != nil {
-		return err
+func boundedErrorText(msg string) string {
+	if len(msg) <= maxDecodeErrLen {
+		return msg
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(dst); err != nil {
-		return err
+	return msg[:maxDecodeErrLen]
+}
+
+// decodeExactObject decodes a JSON object strictly matching known canonical keys by exact case,
+// rejecting case-insensitive aliases of any known key while ignoring unrelated extension fields.
+func decodeExactObject(raw json.RawMessage, knownLower map[string]string, handle func(key string, val json.RawMessage) error) error {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("expected JSON object")
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("unexpected trailing JSON tokens")
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("malformed JSON object")
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return errors.New("expected JSON object")
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return errors.New("malformed JSON object key")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected string object key")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return errors.New("malformed JSON object value")
+		}
+		if canon, isKnown := knownLower[strings.ToLower(key)]; isKnown {
+			if key != canon {
+				return fmt.Errorf("ambiguous case-alias field for %s", canon)
+			}
+			if err := handle(canon, val); err != nil {
+				return err
+			}
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return errors.New("malformed JSON object")
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return errors.New("unterminated JSON object")
 	}
 	return nil
 }
 
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(trimJSONWhitespace(raw), []byte("null"))
+}
+
+func decodeOptionalStringField(raw json.RawMessage, field string) (*string, error) {
+	t := trimJSONWhitespace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return nil, nil
+	}
+	if t[0] != '"' {
+		return nil, fmt.Errorf("invalid string field %s", field)
+	}
+	var s string
+	if err := json.Unmarshal(t, &s); err != nil {
+		return nil, fmt.Errorf("invalid string field %s", field)
+	}
+	return &s, nil
+}
+
+func decodeOptionalBoolField(raw json.RawMessage, field string) (*bool, error) {
+	t := trimJSONWhitespace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return nil, nil
+	}
+	if bytes.Equal(t, []byte("true")) {
+		v := true
+		return &v, nil
+	}
+	if bytes.Equal(t, []byte("false")) {
+		v := false
+		return &v, nil
+	}
+	return nil, fmt.Errorf("invalid boolean field %s", field)
+}
+
+func decodeOptionalNumberToken(raw json.RawMessage, field string) (*json.Number, error) {
+	t := trimJSONWhitespace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return nil, nil
+	}
+	if t[0] == '"' || !isStrictJSONNumber(t) {
+		return nil, fmt.Errorf("invalid numeric field %s", field)
+	}
+	n := json.Number(string(t))
+	return &n, nil
+}
+
+func decodeOptionalStringSlice(raw json.RawMessage, field string) ([]string, error) {
+	t := trimJSONWhitespace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return nil, nil
+	}
+	if t[0] != '[' {
+		return nil, fmt.Errorf("invalid string array field %s", field)
+	}
+	var items []string
+	if err := json.Unmarshal(t, &items); err != nil {
+		return nil, fmt.Errorf("invalid string array field %s", field)
+	}
+	return items, nil
+}
+
+// countJSONArrayElements streams a JSON array and counts elements without retaining raw messages.
+func countJSONArrayElements(raw json.RawMessage, field string) (int, error) {
+	t := trimJSONWhitespace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return 0, nil
+	}
+	if t[0] != '[' {
+		return 0, fmt.Errorf("invalid array field %s", field)
+	}
+	dec := json.NewDecoder(bytes.NewReader(t))
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, fmt.Errorf("invalid array field %s", field)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return 0, fmt.Errorf("invalid array field %s", field)
+	}
+	count := 0
+	for dec.More() {
+		var discard any
+		if err := dec.Decode(&discard); err != nil {
+			return 0, fmt.Errorf("invalid array element in %s", field)
+		}
+		count++
+		if count > maxNestedArrayElements {
+			return 0, fmt.Errorf("array field %s exceeded safety limit", field)
+		}
+	}
+	return count, nil
+}
+
+// parseOptionalFloat validates strict JSON number syntax and rejects nonzero underflow to zero (M04).
 func parseOptionalFloat(n *json.Number) (*float64, bool) {
 	if n == nil {
 		return nil, true
@@ -128,12 +350,9 @@ func parseOptionalFloat(n *json.Number) (*float64, bool) {
 	if s == "" {
 		return nil, true
 	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+	_, v, err := ParseBoundedJSONDecimal([]byte(s))
+	if err != nil {
 		return nil, false
-	}
-	if v == 0 {
-		v = 0
 	}
 	return &v, true
 }
@@ -161,58 +380,281 @@ func trimStringPtr(s *string) string {
 	return strings.TrimSpace(*s)
 }
 
-// Raw comparator response for /publico/ofertas/electricidad and /publico/ofertas/gas.
-type rawComparatorEnvelope struct {
-	Avisos              []string             `json:"avisos"`
-	ResultadoComparador []rawComparatorOffer `json:"resultadoComparador"`
-}
+var (
+	comparatorEnvelopeKnownKeys = map[string]string{
+		"avisos":              "avisos",
+		"resultadocomparador": "resultadoComparador",
+		"errorgestor":         "errorGestor",
+		"consumo1":            "consumo1",
+		"consumo2":            "consumo2",
+		"consumo3":            "consumo3",
+	}
+
+	comparatorOfferKnownKeys = map[string]string{
+		"id":                          "id",
+		"idhistorico":                 "idHistorico",
+		"idcomercializadora":          "idComercializadora",
+		"comercializadora":            "comercializadora",
+		"oferta":                      "oferta",
+		"tipoelectricidad":            "tipoElectricidad",
+		"tipogas":                     "tipoGas",
+		"tiporevision":                "tipoRevision",
+		"importeprimeranio":           "importePrimerAnio",
+		"importesegundoanio":          "importeSegundoAnio",
+		"validez":                     "validez",
+		"serviciosadicionales":        "serviciosAdicionales",
+		"tiposervicioadicional":       "tipoServicioAdicional",
+		"penalizacion":                "penalizacion",
+		"importeestimadopenalizacion": "importeEstimadoPenalizacion",
+		"verde":                       "verde",
+		"unicafranja":                 "unicaFranja",
+		"tarifa":                      "tarifa",
+		"autoconsumo":                 "autoconsumo",
+	}
+
+	publicOfferKnownKeys = map[string]string{
+		"nombreempresa":         "nombreEmpresa",
+		"nombremarca":           "nombreMarca",
+		"nombreoferta":          "nombreOferta",
+		"tipooferta":            "tipoOferta",
+		"estado":                "estado",
+		"territorio":            "territorio",
+		"fechadesde":            "fechaDesde",
+		"fechahasta":            "fechaHasta",
+		"descripcion":           "descripcion",
+		"inforevision":          "infoRevision",
+		"weboferta":             "webOferta",
+		"webcontrato":           "webContrato",
+		"serviciosobligatorios": "serviciosObligatorios",
+		"limitada":              "limitada",
+		"periodos":              "periodos",
+		"electricidad":          "electricidad",
+		"gas":                   "gas",
+	}
+
+	publicOfferElecKnownKeys = map[string]string{
+		"potenciacontratadaminima": "potenciaContratadaMinima",
+		"potenciacontratadamaxima": "potenciaContratadaMaxima",
+		"consumoenergiaminimo":     "consumoEnergiaMinimo",
+		"consumoenergiamaximo":     "consumoEnergiaMaximo",
+		"energiaverde":             "energiaVerde",
+		"tipoplanelectricidad":     "tipoPlanElectricidad",
+		"permanenciaelec":          "permanenciaElec",
+	}
+
+	publicOfferGasKnownKeys = map[string]string{
+		"consumogasminimo":  "consumoGasMinimo",
+		"consumogasmaximo":  "consumoGasMaximo",
+		"tipoplangas":       "tipoPlanGas",
+		"permanenciagas":    "permanenciaGas",
+		"permanenciagasmax": "permanenciaGasMax",
+	}
+
+	regulatoryParamKnownKeys = map[string]string{
+		"grupo":       "grupo",
+		"nombre":      "nombre",
+		"valor":       "valor",
+		"fechainicio": "fechaInicio",
+		"fechafin":    "fechaFin",
+	}
+
+	provinceKnownKeys = map[string]string{
+		"cp":        "cp",
+		"provincia": "provincia",
+	}
+
+	profileKnownKeys = map[string]string{
+		"id":           "id",
+		"nombreperfil": "nombrePerfil",
+		"descripcion":  "descripcion",
+		"consumoanual": "consumoAnual",
+	}
+)
 
 type rawComparatorOffer struct {
-	ID                          *json.Number `json:"id"`
-	IDHistorico                 *json.Number `json:"idHistorico"`
-	IDComercializadora          *json.Number `json:"idComercializadora"`
-	Comercializadora            *string      `json:"comercializadora"`
-	Oferta                      *string      `json:"oferta"`
-	TipoElectricidad            *string      `json:"tipoElectricidad"`
-	TipoGas                     *string      `json:"tipoGas"`
-	TipoRevision                *json.Number `json:"tipoRevision"`
-	ImportePrimerAnio           *json.Number `json:"importePrimerAnio"`
-	ImporteSegundoAnio          *json.Number `json:"importeSegundoAnio"`
-	Validez                     *string      `json:"validez"`
-	ServiciosAdicionales        *bool        `json:"serviciosAdicionales"`
-	TipoServicioAdicional       *string      `json:"tipoServicioAdicional"`
-	Penalizacion                *bool        `json:"penalizacion"`
-	ImporteEstimadoPenalizacion *json.Number `json:"importeEstimadoPenalizacion"`
-	Verde                       *bool        `json:"verde"`
-	UnicaFranja                 *string      `json:"unicaFranja"`
-	Tarifa                      *json.Number `json:"tarifa"`
-	Autoconsumo                 *bool        `json:"autoconsumo"`
+	ID                          *json.Number
+	IDHistorico                 *json.Number
+	IDComercializadora          *json.Number
+	Comercializadora            *string
+	Oferta                      *string
+	TipoElectricidad            *string
+	TipoGas                     *string
+	TipoRevision                *json.Number
+	ImportePrimerAnio           *json.Number
+	ImporteSegundoAnio          *json.Number
+	Validez                     *string
+	ServiciosAdicionales        *bool
+	TipoServicioAdicional       *string
+	Penalizacion                *bool
+	ImporteEstimadoPenalizacion *json.Number
+	Verde                       *bool
+	UnicaFranja                 *string
+	Tarifa                      *json.Number
+	Autoconsumo                 *bool
 }
 
-func decodeComparatorEnvelope(body []byte, routeLabel string) ([]ComparatorOffer, []string, []string, error) {
+func decodeRawComparatorOffer(raw json.RawMessage) (rawComparatorOffer, error) {
+	var r rawComparatorOffer
+	err := decodeExactObject(raw, comparatorOfferKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "id":
+			r.ID, err = decodeOptionalNumberToken(val, key)
+		case "idHistorico":
+			r.IDHistorico, err = decodeOptionalNumberToken(val, key)
+		case "idComercializadora":
+			r.IDComercializadora, err = decodeOptionalNumberToken(val, key)
+		case "comercializadora":
+			r.Comercializadora, err = decodeOptionalStringField(val, key)
+		case "oferta":
+			r.Oferta, err = decodeOptionalStringField(val, key)
+		case "tipoElectricidad":
+			r.TipoElectricidad, err = decodeOptionalStringField(val, key)
+		case "tipoGas":
+			r.TipoGas, err = decodeOptionalStringField(val, key)
+		case "tipoRevision":
+			r.TipoRevision, err = decodeOptionalNumberToken(val, key)
+		case "importePrimerAnio":
+			r.ImportePrimerAnio, err = decodeOptionalNumberToken(val, key)
+		case "importeSegundoAnio":
+			r.ImporteSegundoAnio, err = decodeOptionalNumberToken(val, key)
+		case "validez":
+			r.Validez, err = decodeOptionalStringField(val, key)
+		case "serviciosAdicionales":
+			r.ServiciosAdicionales, err = decodeOptionalBoolField(val, key)
+		case "tipoServicioAdicional":
+			r.TipoServicioAdicional, err = decodeOptionalStringField(val, key)
+		case "penalizacion":
+			r.Penalizacion, err = decodeOptionalBoolField(val, key)
+		case "importeEstimadoPenalizacion":
+			r.ImporteEstimadoPenalizacion, err = decodeOptionalNumberToken(val, key)
+		case "verde":
+			r.Verde, err = decodeOptionalBoolField(val, key)
+		case "unicaFranja":
+			r.UnicaFranja, err = decodeOptionalStringField(val, key)
+		case "tarifa":
+			r.Tarifa, err = decodeOptionalNumberToken(val, key)
+		case "autoconsumo":
+			r.Autoconsumo, err = decodeOptionalBoolField(val, key)
+		}
+		return err
+	})
+	return r, err
+}
+
+type decodedComparatorEnvelope struct {
+	Offers               []ComparatorOffer
+	RawTotal             int
+	Discarded            int
+	UpstreamWarnings     []string
+	Warnings             []string
+	EffectiveConsumption *EffectiveConsumptionEcho
+}
+
+func decodeComparatorEnvelope(ctx context.Context, body []byte, routeLabel string) (*decodedComparatorEnvelope, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if len(body) == 0 || body[0] != '{' {
-		return nil, nil, nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s endpoint did not return a JSON object", routeLabel)}
+		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s endpoint did not return a JSON object", routeLabel)}
 	}
-	var env rawComparatorEnvelope
-	if err := decodeStrictJSON(body, &env); err != nil {
-		return nil, nil, nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s endpoint returned invalid JSON: %s", routeLabel, err.Error())}
+	if err := validateUpstreamJSONWithLimits(ctx, body, streamLimits{
+		namedArrayKey:    "resultadoComparador",
+		maxNamedArray:    maxComparatorRows,
+		maxNestedArray:   maxNestedArrayElements,
+		maxTotalElements: maxTotalElements,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, &UpstreamError{Message: boundedErrorText(fmt.Sprintf("CNMC %s endpoint returned invalid JSON: %s", routeLabel, err.Error()))}
 	}
-	if len(env.ResultadoComparador) > maxComparatorRows {
-		return nil, nil, nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s response exceeded %d-row safety limit", routeLabel, maxComparatorRows)}
+
+	var (
+		avisos      []string
+		errorGestor *string
+		hasResult   bool
+		resultRaw   json.RawMessage
+		c1Num       *json.Number
+		c2Num       *json.Number
+		c3Num       *json.Number
+	)
+	if err := decodeExactObject(body, comparatorEnvelopeKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "avisos":
+			avisos, err = decodeOptionalStringSlice(val, key)
+		case "errorGestor":
+			errorGestor, err = decodeOptionalStringField(val, key)
+		case "resultadoComparador":
+			hasResult = true
+			resultRaw = val
+		case "consumo1":
+			c1Num, err = decodeOptionalNumberToken(val, key)
+		case "consumo2":
+			c2Num, err = decodeOptionalNumberToken(val, key)
+		case "consumo3":
+			c3Num, err = decodeOptionalNumberToken(val, key)
+		}
+		return err
+	}); err != nil {
+		return nil, &UpstreamError{Message: boundedErrorText(fmt.Sprintf("CNMC %s endpoint returned invalid JSON: %s", routeLabel, err.Error()))}
+	}
+
+	// H04: Non-empty errorGestor indicates an upstream calculation/domain failure.
+	if trimStringPtr(errorGestor) != "" {
+		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s calculation failed (upstream errorGestor)", routeLabel)}
+	}
+	// H04: resultadoComparador must be an explicit JSON array (missing or null is an error, [] is honest empty).
+	resTrim := trimJSONWhitespace(resultRaw)
+	if !hasResult || len(resTrim) == 0 || resTrim[0] != '[' {
+		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s response missing resultadoComparador array", routeLabel)}
+	}
+
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(resTrim, &rawItems); err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s response contained invalid resultadoComparador array", routeLabel)}
+	}
+	if len(rawItems) > maxComparatorRows {
+		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s response exceeded %d-row safety limit", routeLabel, maxComparatorRows)}
 	}
 
 	var upstreamWarnings []string
-	for _, a := range env.Avisos {
+	for _, a := range avisos {
 		if t := strings.TrimSpace(a); t != "" {
 			upstreamWarnings = append(upstreamWarnings, t)
 		}
 	}
 
+	var effCons *EffectiveConsumptionEcho
+	c1, okC1 := parseOptionalFloat(c1Num)
+	c2, okC2 := parseOptionalFloat(c2Num)
+	c3, okC3 := parseOptionalFloat(c3Num)
+	if okC1 && okC2 && okC3 && (c1 != nil || c2 != nil || c3 != nil) {
+		eff := &EffectiveConsumptionEcho{P1KWh: c1, P2KWh: c2, P3KWh: c3}
+		if c1 != nil && c2 != nil && c3 != nil {
+			sum := *c1 + *c2 + *c3
+			eff.AnnualKWh = &sum
+		}
+		effCons = eff
+	}
+
 	var warnings []string
-	offers := make([]ComparatorOffer, 0, len(env.ResultadoComparador))
+	offers := make([]ComparatorOffer, 0, len(rawItems))
 	unusable := 0
 
-	for _, r := range env.ResultadoComparador {
+	for idx, itemRaw := range rawItems {
+		if ctx != nil && idx&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		r, err := decodeRawComparatorOffer(itemRaw)
+		if err != nil {
+			return nil, &UpstreamError{Message: boundedErrorText(fmt.Sprintf("CNMC %s endpoint returned invalid JSON: %s", routeLabel, err.Error()))}
+		}
 		name := trimStringPtr(r.Oferta)
 		if name == "" {
 			unusable++
@@ -254,71 +696,205 @@ func decodeComparatorEnvelope(body []byte, routeLabel string) ([]ComparatorOffer
 		})
 	}
 
-	if len(env.ResultadoComparador) > 0 && len(offers) == 0 {
-		return nil, nil, nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s response contained %d unusable offer rows", routeLabel, unusable)}
+	if len(rawItems) > 0 && len(offers) == 0 {
+		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC %s response contained %d unusable offer rows", routeLabel, unusable)}
 	}
 	if unusable > 0 {
 		warnings = append(warnings, fmt.Sprintf("skipped %d unusable upstream offer rows with missing offer name or invalid numbers", unusable))
 	}
-	return offers, upstreamWarnings, warnings, nil
+	return &decodedComparatorEnvelope{
+		Offers:               offers,
+		RawTotal:             len(rawItems),
+		Discarded:            unusable,
+		UpstreamWarnings:     upstreamWarnings,
+		Warnings:             warnings,
+		EffectiveConsumption: effCons,
+	}, nil
 }
 
-// Raw OpenAPI /APIPublica/ofertas structs.
 type rawPublicOffer struct {
-	NombreEmpresa         *string             `json:"nombreEmpresa"`
-	NombreMarca           *string             `json:"nombreMarca"`
-	NombreOferta          *string             `json:"nombreOferta"`
-	TipoOferta            *string             `json:"tipoOferta"`
-	Estado                *string             `json:"estado"`
-	Territorio            *string             `json:"territorio"`
-	FechaDesde            *string             `json:"fechaDesde"`
-	FechaHasta            *string             `json:"fechaHasta"`
-	Descripcion           *string             `json:"descripcion"`
-	InfoRevision          *string             `json:"infoRevision"`
-	WebOferta             *string             `json:"webOferta"`
-	WebContrato           *string             `json:"webContrato"`
-	ServiciosObligatorios *bool               `json:"serviciosObligatorios"`
-	Limitada              *string             `json:"limitada"`
-	Periodos              []json.RawMessage   `json:"periodos"`
-	Electricidad          *rawPublicOfferElec `json:"electricidad"`
-	Gas                   *rawPublicOfferGas  `json:"gas"`
+	NombreEmpresa         *string
+	NombreMarca           *string
+	NombreOferta          *string
+	TipoOferta            *string
+	Estado                *string
+	Territorio            *string
+	FechaDesde            *string
+	FechaHasta            *string
+	Descripcion           *string
+	InfoRevision          *string
+	WebOferta             *string
+	WebContrato           *string
+	ServiciosObligatorios *bool
+	Limitada              *string
+	PeriodCount           int
+	Electricidad          *rawPublicOfferElec
+	Gas                   *rawPublicOfferGas
 }
 
 type rawPublicOfferElec struct {
-	PotenciaContratadaMinima *json.Number `json:"potenciaContratadaMinima"`
-	PotenciaContratadaMaxima *json.Number `json:"potenciaContratadaMaxima"`
-	ConsumoEnergiaMinimo     *json.Number `json:"consumoEnergiaMinimo"`
-	ConsumoEnergiaMaximo     *json.Number `json:"consumoEnergiaMaximo"`
-	EnergiaVerde             *bool        `json:"energiaVerde"`
-	TipoPlanElectricidad     *string      `json:"tipoPlanElectricidad"`
-	PermanenciaElec          *bool        `json:"permanenciaElec"`
+	PotenciaContratadaMinima *json.Number
+	PotenciaContratadaMaxima *json.Number
+	ConsumoEnergiaMinimo     *json.Number
+	ConsumoEnergiaMaximo     *json.Number
+	EnergiaVerde             *bool
+	TipoPlanElectricidad     *string
+	PermanenciaElec          *bool
 }
 
 type rawPublicOfferGas struct {
-	ConsumoGasMinimo  *json.Number `json:"consumoGasMinimo"`
-	ConsumoGasMaximo  *json.Number `json:"consumoGasMaximo"`
-	TipoPlanGas       *string      `json:"tipoPlanGas"`
-	PermanenciaGas    *bool        `json:"permanenciaGas"`
-	PermanenciaGasMax *json.Number `json:"permanenciaGasMax"`
+	ConsumoGasMinimo  *json.Number
+	ConsumoGasMaximo  *json.Number
+	TipoPlanGas       *string
+	PermanenciaGas    *bool
+	PermanenciaGasMax *json.Number
 }
 
-func decodePublicOffers(body []byte) ([]PublicOffer, bool, []string, error) {
+func decodeRawPublicOfferElec(raw json.RawMessage) (*rawPublicOfferElec, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var e rawPublicOfferElec
+	err := decodeExactObject(raw, publicOfferElecKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "potenciaContratadaMinima":
+			e.PotenciaContratadaMinima, err = decodeOptionalNumberToken(val, key)
+		case "potenciaContratadaMaxima":
+			e.PotenciaContratadaMaxima, err = decodeOptionalNumberToken(val, key)
+		case "consumoEnergiaMinimo":
+			e.ConsumoEnergiaMinimo, err = decodeOptionalNumberToken(val, key)
+		case "consumoEnergiaMaximo":
+			e.ConsumoEnergiaMaximo, err = decodeOptionalNumberToken(val, key)
+		case "energiaVerde":
+			e.EnergiaVerde, err = decodeOptionalBoolField(val, key)
+		case "tipoPlanElectricidad":
+			e.TipoPlanElectricidad, err = decodeOptionalStringField(val, key)
+		case "permanenciaElec":
+			e.PermanenciaElec, err = decodeOptionalBoolField(val, key)
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+func decodeRawPublicOfferGas(raw json.RawMessage) (*rawPublicOfferGas, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var g rawPublicOfferGas
+	err := decodeExactObject(raw, publicOfferGasKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "consumoGasMinimo":
+			g.ConsumoGasMinimo, err = decodeOptionalNumberToken(val, key)
+		case "consumoGasMaximo":
+			g.ConsumoGasMaximo, err = decodeOptionalNumberToken(val, key)
+		case "tipoPlanGas":
+			g.TipoPlanGas, err = decodeOptionalStringField(val, key)
+		case "permanenciaGas":
+			g.PermanenciaGas, err = decodeOptionalBoolField(val, key)
+		case "permanenciaGasMax":
+			g.PermanenciaGasMax, err = decodeOptionalNumberToken(val, key)
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
+func decodeRawPublicOffer(raw json.RawMessage) (rawPublicOffer, error) {
+	var r rawPublicOffer
+	err := decodeExactObject(raw, publicOfferKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "nombreEmpresa":
+			r.NombreEmpresa, err = decodeOptionalStringField(val, key)
+		case "nombreMarca":
+			r.NombreMarca, err = decodeOptionalStringField(val, key)
+		case "nombreOferta":
+			r.NombreOferta, err = decodeOptionalStringField(val, key)
+		case "tipoOferta":
+			r.TipoOferta, err = decodeOptionalStringField(val, key)
+		case "estado":
+			r.Estado, err = decodeOptionalStringField(val, key)
+		case "territorio":
+			r.Territorio, err = decodeOptionalStringField(val, key)
+		case "fechaDesde":
+			r.FechaDesde, err = decodeOptionalStringField(val, key)
+		case "fechaHasta":
+			r.FechaHasta, err = decodeOptionalStringField(val, key)
+		case "descripcion":
+			r.Descripcion, err = decodeOptionalStringField(val, key)
+		case "infoRevision":
+			r.InfoRevision, err = decodeOptionalStringField(val, key)
+		case "webOferta":
+			r.WebOferta, err = decodeOptionalStringField(val, key)
+		case "webContrato":
+			r.WebContrato, err = decodeOptionalStringField(val, key)
+		case "serviciosObligatorios":
+			r.ServiciosObligatorios, err = decodeOptionalBoolField(val, key)
+		case "limitada":
+			r.Limitada, err = decodeOptionalStringField(val, key)
+		case "periodos":
+			r.PeriodCount, err = countJSONArrayElements(val, key)
+		case "electricidad":
+			r.Electricidad, err = decodeRawPublicOfferElec(val)
+		case "gas":
+			r.Gas, err = decodeRawPublicOfferGas(val)
+		}
+		return err
+	})
+	return r, err
+}
+
+func decodePublicOffers(ctx context.Context, body []byte) ([]PublicOffer, int, int, bool, []string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, false, nil, err
+		}
+	}
 	if len(body) == 0 || body[0] != '[' {
-		return nil, false, nil, &UpstreamError{Message: "CNMC offers endpoint did not return a JSON array"}
+		return nil, 0, 0, false, nil, &UpstreamError{Message: "CNMC offers endpoint did not return a JSON array"}
 	}
-	var rawRows []rawPublicOffer
-	if err := decodeStrictJSON(body, &rawRows); err != nil {
-		return nil, false, nil, &UpstreamError{Message: "CNMC offers endpoint returned invalid JSON: " + err.Error()}
-	}
-	if len(rawRows) > maxCatalogOfferRows {
-		return nil, false, nil, &UpstreamError{Message: fmt.Sprintf("CNMC offers response exceeded %d-row safety limit", maxCatalogOfferRows)}
+	if err := validateUpstreamJSONWithLimits(ctx, body, streamLimits{
+		maxRootArray:     maxCatalogOfferRows,
+		maxNestedArray:   maxNestedArrayElements,
+		maxTotalElements: maxTotalElements,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, 0, false, nil, err
+		}
+		return nil, 0, 0, false, nil, &UpstreamError{Message: boundedErrorText("CNMC offers endpoint returned invalid JSON: " + err.Error())}
 	}
 
-	offers := make([]PublicOffer, 0, len(rawRows))
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(body, &rawItems); err != nil {
+		return nil, 0, 0, false, nil, &UpstreamError{Message: "CNMC offers endpoint returned invalid JSON array"}
+	}
+	if len(rawItems) > maxCatalogOfferRows {
+		return nil, 0, 0, false, nil, &UpstreamError{Message: fmt.Sprintf("CNMC offers response exceeded %d-row safety limit", maxCatalogOfferRows)}
+	}
+
+	offers := make([]PublicOffer, 0, len(rawItems))
 	unusable := 0
 	sawNullCompany := false
 
-	for _, r := range rawRows {
+	for idx, itemRaw := range rawItems {
+		if ctx != nil && idx&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, 0, false, nil, err
+			}
+		}
+		r, err := decodeRawPublicOffer(itemRaw)
+		if err != nil {
+			return nil, 0, 0, false, nil, &UpstreamError{Message: boundedErrorText("CNMC offers endpoint returned invalid JSON: " + err.Error())}
+		}
 		name := trimStringPtr(r.NombreOferta)
 		if name == "" {
 			unusable++
@@ -385,74 +961,122 @@ func decodePublicOffers(body []byte) ([]PublicOffer, bool, []string, error) {
 			ContractURL:        trimStringPtr(r.WebContrato),
 			MandatoryServices:  r.ServiciosObligatorios,
 			Eligibility:        trimStringPtr(r.Limitada),
-			PeriodCount:        len(r.Periodos),
+			PeriodCount:        r.PeriodCount,
 			ElectricityDetails: elecDetails,
 			GasDetails:         gasDetails,
 		})
 	}
 
-	if len(rawRows) > 0 && len(offers) == 0 {
-		return nil, false, nil, &UpstreamError{Message: fmt.Sprintf("CNMC offers response contained %d unusable offer rows", unusable)}
+	if len(rawItems) > 0 && len(offers) == 0 {
+		return nil, len(rawItems), unusable, false, nil, &UpstreamError{Message: fmt.Sprintf("CNMC offers response contained %d unusable offer rows", unusable)}
 	}
 	var warnings []string
 	if unusable > 0 {
 		warnings = append(warnings, fmt.Sprintf("skipped %d unusable upstream offer rows", unusable))
 	}
-	return offers, sawNullCompany, warnings, nil
+	return offers, len(rawItems), unusable, sawNullCompany, warnings, nil
 }
 
-// Raw OpenAPI /APIPublica/parametros struct.
 type rawRegulatoryParam struct {
-	Grupo       *string `json:"grupo"`
-	Nombre      *string `json:"nombre"`
-	Valor       *string `json:"valor"`
-	FechaInicio *string `json:"fechaInicio"`
-	FechaFin    *string `json:"fechaFin"`
+	Grupo       *string
+	Nombre      *string
+	Valor       *string
+	FechaInicio *string
+	FechaFin    *string
 }
 
-func decodeRegulatoryParams(body []byte) ([]RegulatoryParam, []string, error) {
+func decodeRawRegulatoryParam(raw json.RawMessage) (rawRegulatoryParam, error) {
+	var r rawRegulatoryParam
+	err := decodeExactObject(raw, regulatoryParamKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "grupo":
+			r.Grupo, err = decodeOptionalStringField(val, key)
+		case "nombre":
+			r.Nombre, err = decodeOptionalStringField(val, key)
+		case "valor":
+			r.Valor, err = decodeOptionalStringField(val, key)
+		case "fechaInicio":
+			r.FechaInicio, err = decodeOptionalStringField(val, key)
+		case "fechaFin":
+			r.FechaFin, err = decodeOptionalStringField(val, key)
+		}
+		return err
+	})
+	return r, err
+}
+
+func decodeRegulatoryParams(ctx context.Context, body []byte) ([]RegulatoryParam, int, int, []string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, nil, err
+		}
+	}
 	if len(body) == 0 || body[0] != '[' {
-		return nil, nil, &UpstreamError{Message: "CNMC parameters endpoint did not return a JSON array"}
+		return nil, 0, 0, nil, &UpstreamError{Message: "CNMC parameters endpoint did not return a JSON array"}
 	}
-	var rawRows []rawRegulatoryParam
-	if err := decodeStrictJSON(body, &rawRows); err != nil {
-		return nil, nil, &UpstreamError{Message: "CNMC parameters endpoint returned invalid JSON: " + err.Error()}
-	}
-	if len(rawRows) > maxParamRows {
-		return nil, nil, &UpstreamError{Message: fmt.Sprintf("CNMC parameters response exceeded %d-row safety limit", maxParamRows)}
+	if err := validateUpstreamJSONWithLimits(ctx, body, streamLimits{
+		maxRootArray:     maxParamRows,
+		maxNestedArray:   maxNestedArrayElements,
+		maxTotalElements: maxTotalElements,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, 0, nil, err
+		}
+		return nil, 0, 0, nil, &UpstreamError{Message: boundedErrorText("CNMC parameters endpoint returned invalid JSON: " + err.Error())}
 	}
 
-	params := make([]RegulatoryParam, 0, len(rawRows))
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(body, &rawItems); err != nil {
+		return nil, 0, 0, nil, &UpstreamError{Message: "CNMC parameters endpoint returned invalid JSON array"}
+	}
+	if len(rawItems) > maxParamRows {
+		return nil, 0, 0, nil, &UpstreamError{Message: fmt.Sprintf("CNMC parameters response exceeded %d-row safety limit", maxParamRows)}
+	}
+
+	params := make([]RegulatoryParam, 0, len(rawItems))
 	unusable := 0
-	for _, r := range rawRows {
+	for idx, itemRaw := range rawItems {
+		if ctx != nil && idx&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, 0, nil, err
+			}
+		}
+		r, err := decodeRawRegulatoryParam(itemRaw)
+		if err != nil {
+			return nil, 0, 0, nil, &UpstreamError{Message: boundedErrorText("CNMC parameters endpoint returned invalid JSON: " + err.Error())}
+		}
 		name := trimStringPtr(r.Nombre)
 		if name == "" {
 			unusable++
 			continue
 		}
-		valRaw := trimStringPtr(r.Valor)
-		valNum, _ := ParseSpanishFloat(valRaw)
+		// M14: Preserve original nullable upstream string verbatim in ValueRaw; trim only parser input.
+		var valNum *float64
+		if r.Valor != nil {
+			valNum, _ = ParseSpanishFloat(*r.Valor)
+		}
 		params = append(params, RegulatoryParam{
 			Group:        trimStringPtr(r.Grupo),
 			Name:         name,
-			ValueRaw:     valRaw,
+			ValueRaw:     r.Valor,
 			ValueNumeric: valNum,
 			StartDate:    trimStringPtr(r.FechaInicio),
 			EndDate:      trimStringPtr(r.FechaFin),
 		})
 	}
-	if len(rawRows) > 0 && len(params) == 0 {
-		return nil, nil, &UpstreamError{Message: fmt.Sprintf("CNMC parameters response contained %d unusable rows", unusable)}
+	if len(rawItems) > 0 && len(params) == 0 {
+		return nil, len(rawItems), unusable, nil, &UpstreamError{Message: fmt.Sprintf("CNMC parameters response contained %d unusable rows", unusable)}
 	}
 	var warnings []string
 	if unusable > 0 {
 		warnings = append(warnings, fmt.Sprintf("skipped %d unusable upstream parameter rows", unusable))
 	}
-	return params, warnings, nil
+	return params, len(rawItems), unusable, warnings, nil
 }
 
 // decodePVPCDate parses /publico/preciosPVPC/ultimaFecha which may arrive as plain text
-// `2026-12-17` or as a JSON string `"2026-12-17"`.
+// `2026-12-17` or as a JSON string `"2026-12-17"`, rejecting sentinel/out-of-range years (L09).
 func decodePVPCDate(body []byte) (string, error) {
 	trimmed := trimJSONWhitespace(body)
 	if len(trimmed) == 0 {
@@ -477,39 +1101,86 @@ func decodePVPCDate(body []byte) (string, error) {
 	if err != nil || parsed.Format("2006-01-02") != candidate {
 		return "", &UpstreamError{Message: "CNMC PVPC date endpoint returned an invalid calendar date"}
 	}
+	if parsed.Year() < MinCalendarYear || parsed.Year() > MaxCalendarYear {
+		return "", &UpstreamError{Message: fmt.Sprintf("CNMC PVPC date endpoint returned out-of-range year (%d)", parsed.Year())}
+	}
 	return candidate, nil
 }
 
 type rawProvince struct {
-	CP        *string `json:"cp"`
-	Provincia *string `json:"provincia"`
+	CP        *string
+	Provincia *string
 }
 
-func decodeProvinces(body []byte) ([]Province, error) {
+func decodeRawProvince(raw json.RawMessage) (rawProvince, error) {
+	var r rawProvince
+	err := decodeExactObject(raw, provinceKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "cp":
+			r.CP, err = decodeOptionalStringField(val, key)
+		case "provincia":
+			r.Provincia, err = decodeOptionalStringField(val, key)
+		}
+		return err
+	})
+	return r, err
+}
+
+func decodeProvinces(ctx context.Context, body []byte) ([]Province, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if len(body) == 0 || body[0] != '[' {
 		return nil, &UpstreamError{Message: "CNMC provinces endpoint did not return a JSON array"}
 	}
-	var rawRows []rawProvince
-	if err := decodeStrictJSON(body, &rawRows); err != nil {
-		return nil, &UpstreamError{Message: "CNMC provinces endpoint returned invalid JSON: " + err.Error()}
+	if err := validateUpstreamJSONWithLimits(ctx, body, streamLimits{
+		maxRootArray:     maxProvinceRows,
+		maxNestedArray:   maxNestedArrayElements,
+		maxTotalElements: maxTotalElements,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, &UpstreamError{Message: boundedErrorText("CNMC provinces endpoint returned invalid JSON: " + err.Error())}
 	}
-	if len(rawRows) > maxProvinceRows {
+
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(body, &rawItems); err != nil {
+		return nil, &UpstreamError{Message: "CNMC provinces endpoint returned invalid JSON array"}
+	}
+	if len(rawItems) > maxProvinceRows {
 		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC provinces response exceeded %d-row safety limit", maxProvinceRows)}
 	}
-	provinces := make([]Province, 0, len(rawRows))
-	for _, r := range rawRows {
+	provinces := make([]Province, 0, len(rawItems))
+	for idx, itemRaw := range rawItems {
+		if ctx != nil && idx&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		r, err := decodeRawProvince(itemRaw)
+		if err != nil {
+			return nil, &UpstreamError{Message: boundedErrorText("CNMC provinces endpoint returned invalid JSON: " + err.Error())}
+		}
 		cp := trimStringPtr(r.CP)
 		name := trimStringPtr(r.Provincia)
 		if cp == "" || name == "" {
 			return nil, &UpstreamError{Message: "CNMC provinces endpoint returned row missing cp or provincia"}
 		}
-		prefix := cp
-		if len(cp) >= 2 {
-			prefix = cp[:2]
+		// M09: Strictly validate 5 ASCII digits and valid Spanish province range 01..52 before slicing.
+		if len(cp) != 5 || !isAllASCIIDigits(cp) {
+			return nil, &UpstreamError{Message: "CNMC provinces endpoint returned malformed postal code"}
+		}
+		provNum, _ := strconv.Atoi(cp[:2])
+		if provNum < 1 || provNum > 52 {
+			return nil, &UpstreamError{Message: "CNMC provinces endpoint returned out-of-range province code"}
 		}
 		provinces = append(provinces, Province{
 			PostalCode:       cp,
-			PostalCodePrefix: prefix,
+			PostalCodePrefix: cp[:2],
 			Name:             name,
 		})
 	}
@@ -520,25 +1191,69 @@ func decodeProvinces(body []byte) ([]Province, error) {
 }
 
 type rawProfile struct {
-	ID           *json.Number `json:"id"`
-	NombrePerfil *string      `json:"nombrePerfil"`
-	Descripcion  *string      `json:"descripcion"`
-	ConsumoAnual *json.Number `json:"consumoAnual"`
+	ID           *json.Number
+	NombrePerfil *string
+	Descripcion  *string
+	ConsumoAnual *json.Number
 }
 
-func decodeProfiles(body []byte) ([]ConsumptionProfile, error) {
+func decodeRawProfile(raw json.RawMessage) (rawProfile, error) {
+	var r rawProfile
+	err := decodeExactObject(raw, profileKnownKeys, func(key string, val json.RawMessage) error {
+		var err error
+		switch key {
+		case "id":
+			r.ID, err = decodeOptionalNumberToken(val, key)
+		case "nombrePerfil":
+			r.NombrePerfil, err = decodeOptionalStringField(val, key)
+		case "descripcion":
+			r.Descripcion, err = decodeOptionalStringField(val, key)
+		case "consumoAnual":
+			r.ConsumoAnual, err = decodeOptionalNumberToken(val, key)
+		}
+		return err
+	})
+	return r, err
+}
+
+func decodeProfiles(ctx context.Context, body []byte) ([]ConsumptionProfile, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if len(body) == 0 || body[0] != '[' {
 		return nil, &UpstreamError{Message: "CNMC profiles endpoint did not return a JSON array"}
 	}
-	var rawRows []rawProfile
-	if err := decodeStrictJSON(body, &rawRows); err != nil {
-		return nil, &UpstreamError{Message: "CNMC profiles endpoint returned invalid JSON: " + err.Error()}
+	if err := validateUpstreamJSONWithLimits(ctx, body, streamLimits{
+		maxRootArray:     maxProfileRows,
+		maxNestedArray:   maxNestedArrayElements,
+		maxTotalElements: maxTotalElements,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, &UpstreamError{Message: boundedErrorText("CNMC profiles endpoint returned invalid JSON: " + err.Error())}
 	}
-	if len(rawRows) > maxProfileRows {
+
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(body, &rawItems); err != nil {
+		return nil, &UpstreamError{Message: "CNMC profiles endpoint returned invalid JSON array"}
+	}
+	if len(rawItems) > maxProfileRows {
 		return nil, &UpstreamError{Message: fmt.Sprintf("CNMC profiles response exceeded %d-row safety limit", maxProfileRows)}
 	}
-	profiles := make([]ConsumptionProfile, 0, len(rawRows))
-	for _, r := range rawRows {
+	profiles := make([]ConsumptionProfile, 0, len(rawItems))
+	for idx, itemRaw := range rawItems {
+		if ctx != nil && idx&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		r, err := decodeRawProfile(itemRaw)
+		if err != nil {
+			return nil, &UpstreamError{Message: boundedErrorText("CNMC profiles endpoint returned invalid JSON: " + err.Error())}
+		}
 		name := trimStringPtr(r.NombrePerfil)
 		if name == "" {
 			return nil, &UpstreamError{Message: "CNMC profiles endpoint returned row missing nombrePerfil"}
